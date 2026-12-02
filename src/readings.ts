@@ -219,9 +219,9 @@ async function readCodex(state: string, host: Host): Promise<ReadingWithLanes> {
  * reading (`<source>-pool-members`): an account joining or leaving moves the pool's use by more
  * than it burned, which the history would read as burn.
  */
-function keepPoolMembers(state: string, source: Source, pool: HubPool): void {
+function keepPoolMembers(state: string, source: Source, pool: HubPool, now: number): void {
   const path = join(state, `${source}-pool-members`);
-  const members = poolMembers(pool);
+  const members = poolMembers(pool, now);
   let before: string | null = null;
   try {
     before = readFileSync(path, "utf8");
@@ -247,8 +247,9 @@ function keepPoolMembers(state: string, source: Source, pool: HubPool): void {
  * (`<source>-pool-<window>.csv`); the lanes are this machine's, as without a hub.
  */
 async function readPool(source: Source, pool: HubPool, state: string, host: Host): Promise<ReadingWithLanes> {
-  const windows = poolWindows(source, pool, host.now());
-  keepPoolMembers(state, source, pool);
+  const now = host.now();
+  const windows = poolWindows(source, pool, now);
+  keepPoolMembers(state, source, pool, now);
   for (const w of windows) {
     record(state, `${source}-pool`, w, 60); // the hub caches a minute: at most a row a minute
   }
