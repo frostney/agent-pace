@@ -11,7 +11,7 @@ import {
   type WindowAssessment,
 } from "./assess.ts";
 import { RESET_JITTER_S } from "./history.ts";
-import { capacity, enabled, inPool, poolName } from "./hub.ts";
+import { capacity, enabled, heldUntil, inPool, poolName } from "./hub.ts";
 import { floatRepr, formatFixed, numberText, roundTo, roundToInt } from "./python-format.ts";
 import { float, type Json, type JsonObject } from "./python-json.ts";
 import { isoOrNull, isoUtc, localClock, localStamp, parseIso } from "./time-format.ts";
@@ -387,6 +387,9 @@ export function hubJson(pool: HubPool, now: number): JsonObject {
       detail: a.detail,
       read_at: isoOrNull(a.readAt),
       cooling_down: a.coolingDown,
+      cooling_until: isoOrNull(a.coolingUntil),
+      cooling_reason: a.coolingReason,
+      held_until: isoOrNull(heldUntil(a, now) ?? null),
       windows: a.windows.map((w) => ({
         window: w.name,
         used: float(w.used),
@@ -408,6 +411,22 @@ function accountBanked(banked: Banked | null, words: Wording): string | null {
   return `${banked.count} banked, ${next}`;
 }
 
+/**
+ * What the hub's cooldown of an account says, such as "cooling down on the hub until Thu 3 Dec
+ * 10:03 (quota)"; for one the pool counts as full while the hub holds it, that it does.
+ */
+function coolingNote(a: HubAccount, now: number, words: Wording): string | null {
+  if (!a.coolingDown) {
+    return null;
+  }
+  const held = heldUntil(a, now);
+  if (held !== undefined) {
+    return `held by the hub for a quota limit until ${words.at(held)}, later than its windows show; counted as full until then`;
+  }
+  const until = a.coolingUntil !== null && a.coolingUntil > now ? ` until ${words.at(a.coolingUntil)}` : "";
+  return `cooling down on the hub${until}${a.coolingReason === null ? "" : ` (${a.coolingReason})`}`;
+}
+
 /** One line for one account on the hub: its windows, resets and banked resets, or why it is left out. */
 function accountLine(a: HubAccount, now: number, words: Wording): string {
   const about = [a.plan, a.weight === null ? null : `weight ${a.weight}`].filter((x) => x !== null);
@@ -426,7 +445,7 @@ function accountLine(a: HubAccount, now: number, words: Wording): string {
     // the last good reading stands in while a read fails (a 429 is left alone as long as it asks)
     a.detail && a.readAt !== null ? `as read ${words.at(a.readAt)} (now ${a.detail})` : null,
     accountBanked(a.banked, words),
-    a.coolingDown ? "cooling down on the hub" : null,
+    coolingNote(a, now, words),
     capacity(a) > 0 ? null : "weight 0, left out of the pool",
   ].filter((x) => x !== null);
   const body = windows.length > 0 ? windows.join(" | ") : "no window running";

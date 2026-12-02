@@ -11,7 +11,7 @@ import { assess, type PaceOptions } from "../src/assess.ts";
 import { poolBanked, poolBlocked, poolMembers, poolWindows } from "../src/hub.ts";
 import { recommend } from "../src/plan.ts";
 import { Float } from "../src/python-format.ts";
-import { bankedLines, lanePhrase, Wording } from "../src/report.ts";
+import { accountLines, bankedLines, lanePhrase, Wording } from "../src/report.ts";
 import type { Banked, HubAccount, LaneReading, UsageWindow } from "../src/usage.ts";
 
 const NOW = 1_800_000_000;
@@ -55,6 +55,8 @@ function hubAccount(
     detail: null,
     readAt: NOW,
     coolingDown: false,
+    coolingUntil: null,
+    coolingReason: null,
     windows,
     limits,
     banked,
@@ -218,6 +220,8 @@ describe("PoolBankedResets", () => {
       detail: null,
       readAt: NOW,
       coolingDown: false,
+      coolingUntil: null,
+      coolingReason: null,
       windows,
       limits: ["7d"],
       banked: { count: 1, credits: [{ expiresAt: NOW + expiresInH * H, title: null, clears: ["7d"] }] },
@@ -519,5 +523,122 @@ describe("PoolSpentWeek", () => {
     const session = { ...win("5h", 50, 3), othersServe: true };
     const [a] = assess("claude-pool", [session, win("7d", 50, 100)], options, banked, null, NOW);
     expect([a?.othersServe, a?.target, a?.banked?.action]).toEqual([false, 100, "fill"]);
+  });
+});
+
+describe("PoolHeldByHub", () => {
+  /** A Codex window `leftH` from its reset: 5h or 7d. */
+  const win = (name: "5h" | "7d", used: number, leftH: number): UsageWindow => ({
+    name,
+    used,
+    resetsAt: NOW + leftH * H,
+    lengthS: (name === "5h" ? 5 : 168) * H,
+    observedAt: NOW,
+  });
+  const pool = (accounts: HubAccount[]) => ({ url: "https://hub.test", observedAt: NOW, accounts });
+  const both = ["5h", "7d"];
+  /** An account the hub is cooling down until `untilH` from now, for `reason`. */
+  const cooling = (account: HubAccount, untilH: number | null, reason: string | null): HubAccount => ({
+    ...account,
+    coolingDown: true,
+    coolingUntil: untilH === null ? null : NOW + untilH * H,
+    coolingReason: reason,
+  });
+  // its week reset early, but the hub still holds it for the 429 that named a reset 20h away
+  const held = () =>
+    cooling(hubAccount("codex 1", [win("5h", 0, 4), win("7d", 0, 140)], both, null), 20, "quota");
+  const other = () => hubAccount("codex 2", [win("5h", 20, 3), win("7d", 30, 100)], both, null);
+
+  test("an account the hub holds for a quota limit its windows do not show is full until the hub lets it go", () => {
+    const [session, week] = poolWindows("codex", pool([held(), other()]), NOW);
+    // its session resets before the hub lets it go, so all of it comes back then, after the pool's reset
+    expect(session).toEqual({ name: "5h", used: 60, resetsAt: NOW + 3 * H, lengthS: 5 * H, observedAt: NOW });
+    // its week comes back whole when the hub lets it go, before the pool's week resets
+    expect(week).toEqual({
+      name: "7d",
+      used: 65,
+      resetsAt: NOW + 100 * H,
+      lengthS: 168 * H,
+      observedAt: NOW,
+      returns: [[NOW + 20 * H, 50]],
+    });
+    expect(poolBlocked(pool([held(), other()]), NOW)).toEqual(["codex 1\u00005h", "codex 1\u00007d"]);
+  });
+
+  test("with every account held the pool is full until the first is let go", () => {
+    const later = cooling(other(), 44, "quota");
+    const [session, week] = poolWindows("codex", pool([held(), later]), NOW);
+    expect([session?.used, session?.resetsAt, week?.used, week?.resetsAt]).toEqual([
+      100,
+      NOW + 20 * H,
+      100,
+      NOW + 20 * H,
+    ]);
+  });
+
+  test("other cooldowns count with the use the account reports", () => {
+    const expected = poolWindows("codex", pool([held(), other()]), NOW);
+    const free = hubAccount("codex 1", [win("5h", 0, 4), win("7d", 0, 140)], both, null);
+    const plain = poolWindows("codex", pool([free, other()]), NOW);
+    expect(plain.map((w) => w.used)).toEqual([10, 15]);
+    for (const account of [
+      cooling(free, 20, "transient_rate_limit"), // not a quota limit
+      cooling(free, -0.1, "quota"), // its time is past
+      cooling(free, null, "quota"), // the hub names no time
+      cooling(free, 20, null), // the hub names no reason
+      { ...held(), coolingDown: false }, // not cooling down at all
+    ]) {
+      expect(poolWindows("codex", pool([account, other()]), NOW)).toEqual(plain);
+      expect(poolBlocked(pool([account, other()]), NOW)).toEqual([]);
+    }
+    expect(expected).not.toEqual(plain);
+  });
+
+  test("a quota cooldown its spent windows account for blocks only as they do", () => {
+    const week = hubAccount("codex 1", [win("7d", 100, 30)], both, null);
+    // the hub's retry time at the week's reset, or seconds after it as a live hub has it
+    for (const extraS of [0, 29, 60]) {
+      const spent = cooling(week, 30 + extraS / H, "quota");
+      // the 5h is blocked by the week, the week counts as the 100% it reports
+      expect(poolBlocked(pool([spent, other()]), NOW)).toEqual(["codex 1\u00005h"]);
+      const [, seven] = poolWindows("codex", pool([spent, other()]), NOW);
+      expect([seven?.used, seven?.resetsAt]).toEqual([65, NOW + 65 * H]);
+    }
+  });
+
+  test("a quota cooldown that outlasts its spent windows holds it in every window until the hub lets it go", () => {
+    // its week resets in 2h, but the hub refuses it until the 429's reset 20h away
+    const spent = cooling(hubAccount("codex 1", [win("7d", 100, 2)], both, null), 20, "quota");
+    expect(poolBlocked(pool([spent, other()]), NOW)).toEqual(["codex 1\u00005h", "codex 1\u00007d"]);
+    const [session, week] = poolWindows("codex", pool([spent, other()]), NOW);
+    expect(session).toEqual({ name: "5h", used: 60, resetsAt: NOW + 3 * H, lengthS: 5 * H, observedAt: NOW });
+    // its week comes back when the hub lets it go, not when the week resets
+    expect(week).toEqual({
+      name: "7d",
+      used: 65,
+      resetsAt: NOW + 100 * H,
+      lengthS: 168 * H,
+      observedAt: NOW,
+      returns: [[NOW + 20 * H, 50]],
+    });
+    // a minute and a second past the reset is no longer that reset
+    const later = cooling(hubAccount("codex 1", [win("7d", 100, 30)], both, null), 30 + 61 / H, "quota");
+    expect(poolBlocked(pool([later, other()]), NOW)).toEqual(["codex 1\u00005h", "codex 1\u00007d"]);
+  });
+
+  test("its line says the hub holds it and the pool counts it as full; other cooldowns say until when and why", () => {
+    const words = new Wording("UTC");
+    const free = hubAccount("codex 3", [win("7d", 10, 140)], both, null);
+    const lines = accountLines(
+      pool([held(), cooling(free, 2, "transient_rate_limit"), cooling(free, null, null)]),
+      NOW,
+      words,
+    );
+    expect(lines).toEqual([
+      "codex 1: 5h 0% resets Fri 15 Jan 12:00 (in 4.0h) | 7d 0% resets Thu 21 Jan 04:00 (in 140.0h); " +
+        "held by the hub for a quota limit until Sat 16 Jan 04:00, later than its windows show; counted as full until then",
+      "codex 3: 7d 10% resets Thu 21 Jan 04:00 (in 140.0h); cooling down on the hub until Fri 15 Jan 10:00 (transient_rate_limit)",
+      "codex 3: 7d 10% resets Thu 21 Jan 04:00 (in 140.0h); cooling down on the hub",
+    ]);
   });
 });

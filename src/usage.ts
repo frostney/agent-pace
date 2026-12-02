@@ -91,6 +91,13 @@ export interface HubAccount {
   readonly readAt: number | null;
   /** The hub has stopped routing to it for now (a cooldown, often a limit reached). */
   readonly coolingDown: boolean;
+  /** When the hub routes to it again, as the hub says; null when it does not say. */
+  readonly coolingUntil: number | null;
+  /**
+   * Why the hub is cooling it down: "quota" for a quota limit, else the hub's own reason (such
+   * as "rate_limit"); null when the hub does not say.
+   */
+  readonly coolingReason: string | null;
   readonly windows: readonly UsageWindow[];
   /** The windows its plan limits, started or not; null when the hub does not say (before 5.2). */
   readonly limits: readonly string[] | null;

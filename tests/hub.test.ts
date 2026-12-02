@@ -363,6 +363,8 @@ describe("HubService", () => {
           plan: null,
           weight: 3,
           cooling_down: false,
+          cooling_until: null,
+          cooling_reason: null,
           state: "ok",
           detail: null,
           read_at: NOW,
@@ -381,6 +383,8 @@ describe("HubService", () => {
           plan: null,
           weight: null,
           cooling_down: true,
+          cooling_until: null,
+          cooling_reason: null,
           state: "ok",
           detail: null,
           read_at: NOW,
@@ -396,6 +400,8 @@ describe("HubService", () => {
           plan: null,
           weight: null,
           cooling_down: false,
+          cooling_until: null,
+          cooling_reason: null,
           state: "disabled",
           detail: null,
           read_at: null,
@@ -408,6 +414,8 @@ describe("HubService", () => {
           plan: null,
           weight: null,
           cooling_down: false,
+          cooling_until: null,
+          cooling_reason: null,
           state: "unreadable",
           detail: "HTTP 401",
           read_at: null,
@@ -720,6 +728,8 @@ describe("HubService", () => {
         plan: "pro",
         weight: null,
         cooling_down: false,
+        cooling_until: null,
+        cooling_reason: null,
         state: "ok",
         detail: null,
         read_at: NOW,
@@ -735,6 +745,8 @@ describe("HubService", () => {
         plan: "promax",
         weight: 2,
         cooling_down: false,
+        cooling_until: null,
+        cooling_reason: null,
         state: "ok",
         detail: null,
         read_at: NOW,
@@ -756,6 +768,51 @@ describe("HubService", () => {
     expect((first.header as Fields)["Chatgpt-Account-Id"]).toBe("acct-e");
   });
 
+  test("a cooldown's end and reason reach the answer, never its status message", async () => {
+    const at = (index: string) => cliproxy.files.find((f) => f.auth_index === index) as Fields;
+    const until = iso(NOW + 86400);
+    Object.assign(at("e5"), {
+      unavailable: true,
+      status_message: '{"error": "upstream-body-should-never-show"}',
+      next_retry_after: until.replace("Z", ".001231071Z"),
+      cooldowns: [
+        { scope: "credential", reason: "credential_quota", retry_at: until, remaining_seconds: 86400 },
+        {
+          scope: "model",
+          model_key: "gpt-6",
+          reason: "transient_error",
+          retry_at: until,
+          remaining_seconds: 86400,
+        },
+      ],
+    });
+    // a retry time CLIProxyAPI still lists for an account it routes to again says nothing
+    Object.assign(at("f6"), { unavailable: false, next_retry_after: iso(NOW - 60), cooldowns: [] });
+    const text = await (await service()(get("/v1/usage/codex"))).text();
+    expect(text).not.toContain("upstream-body-should-never-show");
+    const [held, free] = (parseJson(text) as Fields).accounts as Fields[];
+    // the credential-wide cooldown is a quota limit; a model's other reason does not count then
+    expect([held?.cooling_down, held?.cooling_reason]).toEqual([true, "quota"]);
+    expect(held?.cooling_until).toBeCloseTo(NOW + 86400.001231, 6);
+    expect([free?.cooling_down, free?.cooling_until, free?.cooling_reason]).toEqual([false, null, null]);
+  });
+
+  test("a cooldown with no credential-wide entry takes its models' reasons, the first that is no quota limit", async () => {
+    const bob = cliproxy.files.find((f) => f.auth_index === "b2") as Fields;
+    bob.cooldowns = [
+      { scope: "model", model_key: "a", reason: "quota" },
+      { scope: "model", model_key: "b", reason: "transient_error" },
+      { scope: "model", model_key: "c", reason: "unauthorized" },
+    ];
+    const body = (await (await service()(get("/v1/usage/claude"))).json()) as Fields;
+    const listed = (body.accounts as Fields[])[1];
+    expect([listed?.cooling_down, listed?.cooling_until, listed?.cooling_reason]).toEqual([
+      true,
+      null,
+      "transient_error",
+    ]);
+  });
+
   test("no token, email or upstream body reaches the answer", async () => {
     const text = await (await service()(get("/v1/usage/claude"))).text();
     for (const secret of [MANAGEMENT_KEY, ACCESS_KEY, "example.com", "sk-ant-should-never-show", "$TOKEN$"]) {
@@ -767,7 +824,8 @@ describe("HubService", () => {
     const text = await (await service()(get("/v1/usage/claude"))).text();
     expect(text).toStartWith(
       `{"version": 1, "provider": "claude", "observed_at": ${NOW}.0, "accounts": [{"label": "work", ` +
-        `"plan": null, "weight": 3, "cooling_down": false, "state": "ok", "detail": null, "read_at": ${NOW}.0, ` +
+        `"plan": null, "weight": 3, "cooling_down": false, "cooling_until": null, "cooling_reason": null, ` +
+        `"state": "ok", "detail": null, "read_at": ${NOW}.0, ` +
         `"windows": [{"name": "5h", "used": 40.0, "resets_at": ${NOW + 7200}.0, "length_s": 18000}, `,
     );
   });
@@ -1047,6 +1105,35 @@ describe("HubClient", () => {
     expect(existsSync(c.paths.log)).toBe(false); // codex app-server never started
   });
 
+  test("Codex through the hub: an account the hub holds for a quota limit counts as full until it lets it go", async () => {
+    connect();
+    codexClient();
+    // its limit was reset early, but CLIProxyAPI keeps the cooldown its 429 named
+    Object.assign(cliproxy.files.find((f) => f.auth_index === "e5") as Fields, {
+      unavailable: true,
+      next_retry_after: iso(NOW + 86400),
+      cooldowns: [{ scope: "credential", reason: "credential_quota", retry_at: iso(NOW + 86400) }],
+    });
+    const [out, err] = await c.runPace("codex");
+    expect(err).toBe("");
+    // (100 + 2 * 10) / 3 and (100 + 2 * 20) / 3
+    expect(out).toStartWith("12:25 codex pool (2 accounts): 5h 40% ");
+    expect(out).toContain(" | 7d 47% ");
+    expect(out).toContain(
+      "  codex 1 (pro): 5h 30% resets Wed 22 Oct 13:25 (in 1.0h) | 7d 50% resets Fri 24 Oct 12:25 (in 48.0h); " +
+        "1 banked, next expires Thu 23 Oct 12:25; " +
+        "held by the hub for a quota limit until Thu 23 Oct 12:25, later than its windows show; counted as full until then\n",
+    );
+    const json = await c.json("codex");
+    const account = ((json.hub as Fields).accounts as Fields[])[0] as Fields;
+    expect([account.cooling_down, account.cooling_until, account.cooling_reason, account.held_until]).toEqual(
+      [true, iso(NOW + 86400).replace("Z", "+00:00"), "quota", iso(NOW + 86400).replace("Z", "+00:00")],
+    );
+    expect(readFileSync(join(c.state, "codex-pool-members"), "utf8")).toEndWith(
+      "\n\ncodex 1\u00005h\ncodex 1\u00007d",
+    );
+  });
+
   test("--json: the pool's windows, and each account with its plan, weight and share", async () => {
     connect();
     codexClient();
@@ -1076,6 +1163,9 @@ describe("HubClient", () => {
       detail: null,
       read_at: iso(NOW).replace("Z", "+00:00"),
       cooling_down: false,
+      cooling_until: null,
+      cooling_reason: null,
+      held_until: null,
       windows: [
         { window: "5h", used: 10.0, resets_at: iso(NOW + 4 * 3600).replace("Z", "+00:00"), hours_left: 4.0 },
         {
@@ -1476,7 +1566,8 @@ describe("HubClient", () => {
       `"hub": {"url": "${HUB}", "observed_at": "${iso(NOW).replace("Z", "+00:00")}", "accounts_in_pool": 2, ` +
         `"accounts_enabled": 2, "pool_capacity": 3, "accounts": [{"label": "codex 1", "plan": "pro", "weight": null, ` +
         `"capacity": 1, "in_pool": true, "state": "ok", "detail": null, "read_at": "${iso(NOW).replace("Z", "+00:00")}", ` +
-        `"cooling_down": false, "windows": [{"window": "5h", "used": 30.0, `,
+        `"cooling_down": false, "cooling_until": null, "cooling_reason": null, "held_until": null, ` +
+        `"windows": [{"window": "5h", "used": 30.0, `,
     );
   });
 });

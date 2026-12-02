@@ -297,7 +297,7 @@ $ agent-pace claude
 12:25 claude pool (2 of 3 accounts): 5h 55% 12.0%/h 1.75h left, ends ~51% (40.0%/h lands on 100.0%) -> room left: add work (measuring: start at most 1-2 new lanes) | 7d 65% 0.8%/h (window avg) 84.0h left, runs out in ~45.2h (1.0%/h lands on 100%) -> keep going
 banked 7d reset expires Fri 24 Oct 12:25 (in 48.0h): fill its account by then (needs 0.7%/h, now 0.8%/h), then redeem it on the hub
   work (weight 3): 5h 40% resets Wed 22 Oct 14:25 (in 2.0h) | 7d 60% resets Sat 25 Oct 12:25 (in 72.0h); 1 banked, next expires Fri 24 Oct 12:25
-  claude 2: 5h 100% resets Wed 22 Oct 13:25 (in 1.0h) | 7d 80% resets Mon 27 Oct 11:25 (in 120.0h); cooling down on the hub
+  claude 2: 5h 100% resets Wed 22 Oct 13:25 (in 1.0h) | 7d 80% resets Mon 27 Oct 11:25 (in 120.0h); cooling down on the hub until Wed 22 Oct 13:25 (quota)
   claude 3: disabled on the hub, not in the pool
   claude 4: unreadable (HTTP 401), left out of the pool
 ```
@@ -354,6 +354,8 @@ window in percent and `t` the time that window resets:
   comes back when the week resets: all of it, unless its session resets later; then what the
   session has left comes back with the week and the rest when the session resets (all of it
   then, if the session is spent). Each counts as an account handing its window back, below.
+  An account the hub holds for a quota limit for longer than its spent windows explain is
+  blocked the same way in every window until the hub lets it go (see In the pool, below).
 - **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked. When
   every account is blocked, the time the first gets its room back; otherwise, when none has it
   running, now plus the window's length. The hours left are to that time.
@@ -383,7 +385,17 @@ same.
   0. A disabled account is not counted at all. An unreadable one is left out of both means, and
   the line says so ("2 of 3 accounts"); the room it has is then missing from the verdict. An
   account with weight 0 is left out. An account the hub is cooling down counts with the use it
-  reports. An account whose read fails counts with its last good reading for up to half an
+  reports, and its line says until when and why, as the hub has it
+  (`cooling down on the hub until Wed 22 Oct 13:25 (quota)`), unless the hub holds it for a
+  quota limit for longer than its spent windows explain: no window its plan limits is spent, or
+  the hub's retry time is more than a minute after the last of their resets (it lands seconds
+  after the reset it names). CLIProxyAPI keeps the cooldown of a quota 429 until the reset that
+  429 named, even when the limit was reset early meanwhile, and refuses the account until then.
+  Such an account is blocked (above) in every window until the hub lets it go, and its line
+  says `held by the hub for a quota limit until Thu 23 Oct 12:25, later than its windows show;
+  counted as full until then`. A cooldown for any other reason, or one the
+  hub names no time or reason for, does not block it: the hub routes around a passing error,
+  and the account's windows keep their room meanwhile. An account whose read fails counts with its last good reading for up to half an
   hour (without the windows that have reset since), and its line says when that was read
   ("as read Wed 22 Oct 12:20 (now HTTP 429)"). With no account readable, the reading fails as
   an unreachable endpoint does.
@@ -395,9 +407,10 @@ same.
   its weight changes, or its plan gains or loses a window's limit, or an account starts or
   stops standing in with an older reading, the pool's use moves by more than anything burned:
   the pool's history starts over then (the accounts and shares of the last reading are kept in
-  `<source>-pool-members`), and the rate is measured afresh. When a spent week starts or stops
-  blocking an account, only the windows it blocks jump, so only their history starts over (the
-  blocked accounts follow the members in the same file, after a blank line).
+  `<source>-pool-members`), and the rate is measured afresh. When an account starts or stops
+  being blocked (by a spent week, or held by the hub), only the windows it is blocked in jump,
+  so only their history starts over (the blocked accounts follow the members in the same file,
+  after a blank line).
 - **Others serve:** when an account in the pool whose plan has no such limit can serve now (it
   is not cooling down and no window its plan limits is spent), the hub routes to it once the
   window's pool runs out, so running out stops no work. That window then paces nothing: no target, no
@@ -435,7 +448,9 @@ same.
 `accounts_enabled`, `pool_capacity` (Σ c), and `accounts`, each with `label`, `plan`, `weight`
 (null when unset), `capacity`, `in_pool`, `state` (`ok`, `disabled` or `unreadable`), `detail`
 (why it is unreadable, or why its reading is an older one), `read_at` (when its windows were
-read), `cooling_down`, `windows` (`window`, `used`, `resets_at`,
+read), `cooling_down`, `cooling_until` and `cooling_reason` (as the hub's answer has them),
+`held_until` (until when the pool counts it as blocked because the hub holds it; null when it
+does not), `windows` (`window`, `used`, `resets_at`,
 `hours_left`) and `banked_resets` (`known`, `count`, `credits`). The pool's `windows` are the
 usual window objects.
 
@@ -484,7 +499,12 @@ under `/agent-pace`. Its options:
   claiming, DELETE with the returned reservation in `X-Reset-Reservation` ends that pause.
   The service logs the upstream status and which path started the read.
 - **Answer:** `{"version": 1, "provider", "observed_at", "accounts": [...]}`, each account with
-  `label`, `plan`, `weight`, `cooling_down`, `state`, `detail`, `read_at`, `windows` (`name`,
+  `label`, `plan`, `weight`, `cooling_down`, `cooling_until` (when CLIProxyAPI routes to the
+  account again, its `next_retry_after`; null when it is not cooling down or does not say),
+  `cooling_reason` (`quota` when every cooldown CLIProxyAPI lists for the account is a quota
+  limit, the credential-wide ones when there are any, else the reason of the first other one,
+  such as `transient_rate_limit`; null when it lists none), `state`, `detail`, `read_at`,
+  `windows` (`name`,
   `used`, `resets_at`, `length_s`; times in unix seconds), `limits` (the names of the windows the
   account has a limit on, started or not, so a 5-hour window that has not started is told from
   a plan without one; null for Codex, which does not say, and for an account not read) and
