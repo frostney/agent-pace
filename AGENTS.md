@@ -23,7 +23,8 @@
   after them and the `lane_keep` field), reading a CLIProxyAPI hub's pool on a machine that
   goes through one (the pool's line name, the account lines, the `hub` field, `via: "hub"`,
   a pool window that accounts without its limit keep serving past (its `info` status, null
-  target and note, and that it neither binds the lanes nor leads the alerts or `plan`), the
+  target and note, and that it leads neither the alerts nor `plan` and binds the lanes only when
+  every window is), the
   `<source>-pool-<window>.csv` and `<source>-pool-members` (with its blocked accounts) and
   `<source>-pool-hub` files and
   `agent-pace hub serve` with its help, errors and answer; on a machine without a hub nothing

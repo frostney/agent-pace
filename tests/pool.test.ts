@@ -415,11 +415,12 @@ describe("PoolSpentWeek", () => {
     // 71% at 18%/h with 3h left would say slow down; claude 5 and 6 keep the hub serving
     writeFileSync(
       join(state, "claude-pool-5h.csv"),
-      `${NOW - 1800},62.0,${NOW + 3 * H}\r\n${NOW - 900},66.5,${NOW + 3 * H}\r\n`,
+      `${NOW - 1800},62.0,${NOW + 3 * H}\r\n${NOW - 900},66.5,${NOW + 3 * H}\r\n${NOW},71.0,${NOW + 3 * H}\r\n`,
     );
     const session = { ...win("5h", 71, 3), othersServe: true };
     const week = win("7d", 50, 100);
     const [a, b] = assess("claude-pool", [session, week], options, null, lanes(2), NOW);
+    expect([a?.ratePerHour, a?.projectedAtReset]).toEqual([18, 125]);
     expect([a?.status, a?.target, a?.laneKeep, a?.laneBinding, a?.evenPacePerDay, a?.othersServe]).toEqual([
       "info",
       null,
@@ -430,6 +431,19 @@ describe("PoolSpentWeek", () => {
     ]);
     expect(a?.note).toBe("accounts without a 5h limit keep the hub serving");
     expect([b?.laneBinding, b?.othersServe]).toEqual([true, false]);
+    // on pace to run out with no per-lane burn known, it is not given a headroom of 0
+    expect(assess("claude-pool", [session, week], options, null, null, NOW)[0]?.laneHeadroom).toBeNull();
+    // full, it does not take the lanes from a week with room
+    const roomy = assess(
+      "claude-pool",
+      [{ ...session, used: 100 }, win("7d", 20, 100)],
+      options,
+      null,
+      lanes(2),
+      NOW,
+    );
+    expect([roomy[0]?.laneBinding, roomy[1]?.laneBinding]).toEqual([false, true]);
+    expect(lanePhrase(roomy)).not.toContain("no lane headroom");
     // plan does not route work away from Claude for it, even at its limit
     const codex = assess("codex", [win("7d", 10, 100)], options, null, null, NOW);
     const plan = (claude: UsageWindow) =>
