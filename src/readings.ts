@@ -217,9 +217,10 @@ async function readCodex(state: string, host: Host): Promise<ReadingWithLanes> {
 /**
  * Starts the pool's history over when its accounts or their shares changed since the last
  * reading (`<source>-pool-members`): an account joining or leaving moves the pool's use by more
- * than it burned, which the history would read as burn. An account a spent longer window starts
- * or stops blocking moves only the windows it is blocked in, so only theirs start over; the
- * blocked accounts follow the members in the same file, after a blank line.
+ * than it burned, which the history would read as burn. An account that starts or stops being
+ * blocked (by a spent longer window, or held by the hub) moves only the windows it is blocked
+ * in, so only theirs start over; the blocked accounts follow the members in the same file,
+ * after a blank line.
  */
 function keepPoolMembers(state: string, source: Source, pool: HubPool, now: number): void {
   const path = join(state, `${source}-pool-members`);

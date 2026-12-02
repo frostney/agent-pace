@@ -37,6 +37,7 @@ import {
   type JsonObject,
   parseJson,
 } from "./python-json.ts";
+import { parseIso } from "./time-format.ts";
 import { type Banked, SOURCES, type Source, type UsageWindow } from "./usage.ts";
 
 /** Where the service listens on 127.0.0.1, next to CLIProxyAPI's 8317. */
@@ -461,6 +462,39 @@ class AccountMemory {
   }
 }
 
+/** The cooldown reasons CLIProxyAPI gives a quota limit: a 429 that named when it ends. */
+const QUOTA_REASONS: readonly string[] = ["quota", "credential_quota"];
+
+/**
+ * When the hub routes to a credential it is cooling down again (CLIProxyAPI's
+ * `next_retry_after`, in unix seconds) and why: "quota" when every cooldown it lists is for a
+ * quota limit, else the reason of the first other one. The credential-wide cooldowns are read
+ * when there are any, else those of its models. Both null when it is not cooling down or the
+ * hub does not say; never the status message, which holds the upstream body.
+ */
+function coolingOf(file: Record<string, unknown>): { until: number | null; reason: string | null } {
+  if (file.unavailable !== true) {
+    return { until: null, reason: null };
+  }
+  let until: number | null = null;
+  if (typeof file.next_retry_after === "string") {
+    try {
+      until = parseIso(file.next_retry_after.replaceAll("Z", "+00:00"));
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+    }
+  }
+  const listed = Array.isArray(file.cooldowns)
+    ? file.cooldowns.filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.reason === "string")
+    : [];
+  const wide = listed.filter((c) => c.scope === "credential");
+  const reasons = (wide.length > 0 ? wide : listed).map((c) => c.reason as string);
+  const other = reasons.find((r) => !QUOTA_REASONS.includes(r));
+  return { until, reason: other ?? (reasons.length > 0 ? "quota" : null) };
+}
+
 /** An operator's note names the account, unless it looks like an email address. */
 function labelOf(file: Record<string, unknown>, provider: Source, place: number): string {
   const note = typeof file.note === "string" ? file.note.trim() : "";
@@ -577,11 +611,14 @@ async function readProvider(
       const weight = isPythonInt(file.weight) && typeof file.weight === "number" ? file.weight : null;
       const account = get(file, "id_token");
       const tokenPlan = isRecord(account) && typeof account.plan_type === "string" ? account.plan_type : null;
+      const cooling = coolingOf(file);
       const base = {
         label: labelOf(file, provider, i + 1),
         plan: tokenPlan,
         weight,
         cooling_down: file.unavailable === true,
+        cooling_until: cooling.until === null ? null : float(cooling.until),
+        cooling_reason: cooling.reason,
       };
       const left = (state: string, detail: string | null): JsonObject => ({
         ...base,

@@ -183,6 +183,8 @@ function parseAccount(value: unknown, observedAt: number): HubAccount {
   check(readAt === null || numericValue(readAt) !== null);
   check(typeof get(value, "cooling_down") === "boolean" && Array.isArray(windows));
   const limits = get(value, "limits"); // absent before agent-pace 5.2 on the hub
+  const coolingUntil = get(value, "cooling_until"); // absent before agent-pace 8.0 on the hub
+  check(coolingUntil === null || numericValue(coolingUntil) !== null);
   check(limits === null || (Array.isArray(limits) && limits.every((x) => typeof x === "string")));
   return {
     label: label as string,
@@ -192,6 +194,8 @@ function parseAccount(value: unknown, observedAt: number): HubAccount {
     detail: stringOrNull(get(value, "detail")),
     readAt: readAt === null ? null : (numericValue(readAt) as number),
     coolingDown: get(value, "cooling_down") === true,
+    coolingUntil: coolingUntil === null ? null : (numericValue(coolingUntil) as number),
+    coolingReason: stringOrNull(get(value, "cooling_reason")),
     windows: (windows as unknown[]).map((w) => {
       const name = get(w, "name");
       check(typeof name === "string");
@@ -387,19 +391,43 @@ function spentLonger(account: HubAccount, lengthS: number, now: number): UsageWi
 }
 
 /**
- * When an account blocked by a spent longer window gets room in this window back, and how much
- * of its own window, [when, percent] in order: all of it when the longer window resets, unless
- * this one resets later; then all of it at this one's reset if it is spent too, else what it has
- * left at the longer one's reset and the rest at its own.
+ * When the hub routes again to an account it holds for a quota limit that no window its plan
+ * limits shows spent: until then the hub refuses it, so it cannot use any window either.
+ * CLIProxyAPI keeps such a cooldown until the reset its 429 named, even when the limit was
+ * reset early meanwhile. Undefined when the hub does not hold it so, or when a window its plan
+ * limits is spent, which accounts for the cooldown already.
  */
-function unblocks(own: UsageWindow | undefined, spent: UsageWindow): [number, number][] {
-  if (own === undefined || own.resetsAt <= spent.resetsAt) {
-    return [[spent.resetsAt, 100]];
+export function heldUntil(account: HubAccount, now: number): number | undefined {
+  const until = account.coolingUntil;
+  if (!account.coolingDown || account.coolingReason !== "quota" || until === null || until <= now) {
+    return undefined;
+  }
+  const spent = account.windows.some((x) => limitedBy(account, x.name) && x.used >= 100 && x.resetsAt > now);
+  return spent ? undefined : until;
+}
+
+/**
+ * When an account that cannot use a window `lengthS` long now gets it back: when its spent
+ * longer window resets, or when the hub stops holding it. Undefined when it is not blocked.
+ */
+function blockedUntil(account: HubAccount, lengthS: number, now: number): number | undefined {
+  return spentLonger(account, lengthS, now)?.resetsAt ?? heldUntil(account, now);
+}
+
+/**
+ * When a blocked account gets room in this window back, and how much of its own window,
+ * [when, percent] in order: all of it when it is unblocked, unless this window resets later;
+ * then all of it at this one's reset if it is spent too, else what it has left when it is
+ * unblocked and the rest at its own reset.
+ */
+function unblocks(own: UsageWindow | undefined, at: number): [number, number][] {
+  if (own === undefined || own.resetsAt <= at) {
+    return [[at, 100]];
   }
   return own.used >= 100
     ? [[own.resetsAt, 100]]
     : [
-        [spent.resetsAt, 100 - own.used],
+        [at, 100 - own.used],
         [own.resetsAt, own.used],
       ];
 }
@@ -438,8 +466,9 @@ function poolLengths(members: readonly HubAccount[]): Map<string, number> {
  * each account projected to its own reset, so the target and the verdict answer for the pool.
  *
  * An account whose plan limits a longer window that is spent cannot use this one until that
- * resets: it counts as 100% used, is left out of the mean reset, and gets its room back when
- * the longer window resets (see `unblocks`).
+ * resets, nor can one the hub holds for a quota limit until the hub lets it go (see
+ * `heldUntil`): it counts as 100% used, is left out of the mean reset, and gets its room back
+ * when it is unblocked (see `unblocks`).
  *
  * An account that resets before that mean hands its window back meanwhile: `returns` holds
  * when, and the points of the pool it has used now, which it hands back at least.
@@ -464,14 +493,14 @@ export function poolWindows(source: Source, pool: HubPool, now: number): UsageWi
     let used = 0;
     let resetWeight = 0;
     let resetSum = 0;
-    // each account's window, and the longer window that blocks it, if one does
+    // each account's window, and when it is unblocked, if it is blocked
     const own = counted.map((a) => ({
       a,
       w: a.windows.find((x) => x.name === name),
-      spent: spentLonger(a, lengthS, now),
+      until: blockedUntil(a, lengthS, now),
     }));
-    for (const { a, w, spent } of own) {
-      if (spent) {
+    for (const { a, w, until } of own) {
+      if (until !== undefined) {
         used += capacity(a) * 100;
       } else if (w) {
         used += capacity(a) * w.used;
@@ -480,13 +509,13 @@ export function poolWindows(source: Source, pool: HubPool, now: number): UsageWi
       }
     }
     // what each account hands back, and when: its own reset, or when a blocked one unblocks
-    const backs = own.map(({ a, w, spent }) => ({
+    const backs = own.map(({ a, w, until }) => ({
       a,
-      backs: spent ? unblocks(w, spent) : w ? [[w.resetsAt, w.used] as [number, number]] : [],
+      backs: until !== undefined ? unblocks(w, until) : w ? [[w.resetsAt, w.used] as [number, number]] : [],
     }));
     // with every account blocked the window has room again when the first is unblocked; with
     // none running, a session started now would end a window's length from now
-    const blocked = own.every((x) => x.spent !== undefined);
+    const blocked = own.every((x) => x.until !== undefined);
     const resetsAt =
       resetWeight > 0
         ? resetSum / resetWeight
@@ -606,8 +635,9 @@ export function poolMembers(pool: HubPool): string {
 }
 
 /**
- * The accounts a spent longer window blocks in a pool window, as "label\0window" sorted: when one
- * starts or stops, that window's use jumps by the account's share, so its history starts over.
+ * The accounts blocked in a pool window (by a spent longer window, or held by the hub), as
+ * "label\0window" sorted: when one starts or stops, that window's use jumps by the account's
+ * share, so its history starts over.
  */
 export function poolBlocked(pool: HubPool, now: number): string[] {
   const members = pool.accounts.filter(inPool);
@@ -615,7 +645,7 @@ export function poolBlocked(pool: HubPool, now: number): string[] {
   return members
     .flatMap((a) =>
       [...lengths]
-        .filter(([name, length]) => limitedBy(a, name) && spentLonger(a, length, now) !== undefined)
+        .filter(([name, length]) => limitedBy(a, name) && blockedUntil(a, length, now) !== undefined)
         .map(([name]) => `${a.label}\u0000${name}`),
     )
     .sort();
