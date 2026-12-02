@@ -1244,6 +1244,31 @@ describe("HubClient", () => {
     expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).toEndWith("\n\nclaude 8\u00005h");
   });
 
+  test("a week that stops blocking an account's 5h starts only the 5h's history over", async () => {
+    connect();
+    claudeClient();
+    weekSpentPool();
+    c.clock = NOW - 120;
+    await c.runPace("claude");
+    // claude 8's week resets: its 5h is all there again
+    const k8 = cliproxy.answers.k8 as Record<string, [number, unknown]>;
+    k8[USAGE_URL] = [
+      200,
+      {
+        five_hour: { utilization: 0, resets_at: null },
+        seven_day: { utilization: 0, resets_at: iso(NOW + 168 * 3600) },
+      },
+    ];
+    connect();
+    c.clock = NOW;
+    await c.runPace("claude");
+    expect(readFileSync(join(c.state, "claude-pool-5h.csv"), "utf8")).toBe(
+      `${NOW},21.0,${NOW + 3 * 3600}\r\n`,
+    );
+    expect(readFileSync(join(c.state, "claude-pool-7d.csv"), "utf8").split("\r\n")).toHaveLength(3);
+    expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).not.toContain("\n\n");
+  });
+
   test("plan reads both pools", async () => {
     connect();
     claudeClient();

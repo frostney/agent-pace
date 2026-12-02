@@ -245,7 +245,7 @@ function keepPoolMembers(state: string, source: Source, pool: HubPool, now: numb
       [
         ...blocked.filter((b) => !blockedBefore.includes(b)),
         ...blockedBefore.filter((b) => !blocked.includes(b)),
-      ].map((b) => b.slice(b.indexOf("\u0000") + 1)),
+      ].map((b) => b.slice(b.lastIndexOf("\u0000") + 1)),
     );
     for (const name of readdirSync(state)) {
       const window =

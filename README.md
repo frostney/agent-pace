@@ -351,11 +351,15 @@ window in percent and `t` the time that window resets:
 - **Blocked:** an account whose plan limits a longer window that is spent (its week at 100%)
   cannot use this one until that resets, since no session starts meanwhile: it counts as 100%,
   as the hub's limits page counts it. A spent session never counts the week as full. Its room
-  comes back when the week resets (all of it, or what its session has left if that resets
-  later), which counts as an early reset below. With every account in the window blocked, the
-  window resets when the first gets its room back.
-- **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked; now plus
-  the window's length if none has. The hours left are to that time.
+  comes back when the week resets: all of it, unless its session resets later; then what the
+  session has left comes back with the week and the rest when the session resets (all of it
+  then, if the session is spent). Each counts as an account handing its window back, below.
+- **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked. When
+  every account is blocked, the time the first gets its room back; otherwise, when none has it
+  running, now plus the window's length. The hours left are to that time.
+
+A window shows only while an account in the pool reports it running: with no session running
+on any account, the pool has no 5h line, though the hub's limits page shows one.
 
 If every account in the pool has the window running and burns the same share of its own
 capacity each hour, account `i` ends its window at `u_i + r·h_i`, and the capacity-weighted
@@ -397,7 +401,9 @@ same.
 - **Others serve:** when an account in the pool whose plan has no such limit can serve now (it
   is not cooling down and no window its plan limits is spent), the hub routes to it once the
   window's pool runs out, so running out stops no work. That window then paces nothing: no target, no
-  verdict and no say in the lanes (`status` `info`, `target` null), and its line says
+  verdict, and it binds the lanes only when every window is served past (`status` `info`,
+  `target` null; its lane headroom is still reported, and its being full never says to route
+  work elsewhere), and its line says
   `[accounts without a 5h limit keep the hub serving]` after its use, rate and `runs out in`.
   The lanes and the alerts (`--alerts-only`, `--notify`) go by the other windows, and `plan`
   does not count it as full. A reset banked on the window keeps its advice.

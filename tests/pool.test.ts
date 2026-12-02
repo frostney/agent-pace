@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { assess, type PaceOptions } from "../src/assess.ts";
 import { poolBanked, poolBlocked, poolMembers, poolWindows } from "../src/hub.ts";
 import { recommend } from "../src/plan.ts";
-import { bankedLines, Wording } from "../src/report.ts";
+import { Float } from "../src/python-format.ts";
+import { bankedLines, lanePhrase, Wording } from "../src/report.ts";
 import type { Banked, HubAccount, LaneReading, UsageWindow } from "../src/usage.ts";
 
 const NOW = 1_800_000_000;
@@ -460,6 +461,43 @@ describe("PoolSpentWeek", () => {
       NOW,
     );
     expect([even[1]?.status, even[1]?.target === null]).toEqual(["over", false]);
+  });
+
+  test("a week others serve past caps no 5h, under the even plan or at its reserve", () => {
+    // paired readings make 1 point of 5h cost 0.1 of 7d: at 96% the week would cap the 5h at 56%
+    writeFileSync(
+      join(state, "claude-pool-5h.csv"),
+      `${NOW - 1800},40.0,${NOW + 3 * H}\r\n${NOW - 600},50.0,${NOW + 3 * H}\r\n`,
+    );
+    writeFileSync(
+      join(state, "claude-pool-7d.csv"),
+      `${NOW - 1800},95.0,${NOW + 20 * H}\r\n${NOW - 600},96.0,${NOW + 20 * H}\r\n`,
+    );
+    const week = { ...win("7d", 96, 20), othersServe: true };
+    const capped = assess("claude-pool", [win("5h", 50, 3), win("7d", 96, 20)], options, null, null, NOW);
+    expect([capped[0]?.target, capped[0]?.note?.startsWith("capped by 7d")]).toEqual([56, true]);
+    for (const plan of ["fill", "even"] as const) {
+      const [a, b] = assess("claude-pool", [win("5h", 50, 3), week], { ...options, plan }, null, null, NOW);
+      expect([plan, a?.target instanceof Float ? a.target.value : a?.target, a?.note, b?.status]).toEqual([
+        plan,
+        100,
+        null,
+        "info",
+      ]);
+    }
+  });
+
+  test("a pool whose every window others serve past never says to route work elsewhere", () => {
+    const session = { ...win("5h", 100, 3), othersServe: true };
+    const res = assess(
+      "claude-pool",
+      [session, { ...win("7d", 40, 100), othersServe: true }],
+      options,
+      null,
+      null,
+      NOW,
+    );
+    expect(lanePhrase(res)).toBe("no lane headroom: start nothing new, but keep 1 lane running");
   });
 
   test("a reset banked on a window others serve past keeps its advice", () => {

@@ -778,8 +778,7 @@ export function assess(
     long !== null &&
     options.reserve > 0 &&
     long.used >= 100 - options.reserve &&
-    !banks.get(long.name) &&
-    !servedPast(long)
+    !banks.get(long.name)
   ) {
     plan = "even"; // the long window is down to its reserve: stop filling short windows, make the rest last
   }
@@ -795,7 +794,8 @@ export function assess(
     const leftH = Math.max(0, (w.resetsAt - now) / 3600);
     let target: number | Float | null = new Float(options.target);
     let note: string | null = null;
-    if (plan === "even" && long !== null && w === short) {
+    // (a long window others serve past caps nothing: it paces nothing itself)
+    if (plan === "even" && long !== null && w === short && !servedPast(long)) {
       const k = costRatio(r, rowsOf(long));
       if (k) {
         const windowsLeft = Math.max(1, (long.resetsAt - now) / short.lengthS);
@@ -916,6 +916,7 @@ export function assess(
     } else if (
       lane.laneHeadroom === null &&
       !bank &&
+      !served &&
       projected !== null &&
       (projected > 100 || (dryH !== null && dryH < leftH))
     ) {

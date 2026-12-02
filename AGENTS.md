@@ -22,7 +22,10 @@
   "slow down" and "no lane headroom" saying how many lanes to keep, never none (the wording
   after them and the `lane_keep` field), reading a CLIProxyAPI hub's pool on a machine that
   goes through one (the pool's line name, the account lines, the `hub` field, `via: "hub"`,
-  the `<source>-pool-<window>.csv` and `<source>-pool-members` and `<source>-pool-hub` files and
+  a pool window that accounts without its limit keep serving past (its `info` status, null
+  target and note, and that it neither binds the lanes nor leads the alerts or `plan`), the
+  `<source>-pool-<window>.csv` and `<source>-pool-members` (with its blocked accounts) and
+  `<source>-pool-hub` files and
   `agent-pace hub serve` with its help, errors and answer; on a machine without a hub nothing
   changes, and `hub` is dispatched before the source parser so the sources' help and usage
   errors stay as they were) and `tokens-<source>.json`, which the Python version
