@@ -354,7 +354,7 @@ window in percent and `t` the time that window resets:
   comes back when the week resets: all of it, unless its session resets later; then what the
   session has left comes back with the week and the rest when the session resets (all of it
   then, if the session is spent). Each counts as an account handing its window back, below.
-  An account the hub holds for a quota limit that no window its plan limits shows spent is
+  An account the hub holds for a quota limit for longer than its spent windows explain is
   blocked the same way in every window until the hub lets it go (see In the pool, below).
 - **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked. When
   every account is blocked, the time the first gets its room back; otherwise, when none has it
@@ -387,11 +387,13 @@ same.
   account with weight 0 is left out. An account the hub is cooling down counts with the use it
   reports, and its line says until when and why, as the hub has it
   (`cooling down on the hub until Wed 22 Oct 13:25 (quota)`), unless the hub holds it for a
-  quota limit that no window its plan limits shows spent: CLIProxyAPI keeps the cooldown of a
-  quota 429 until the reset that 429 named, even when the limit was reset early meanwhile, and
-  refuses the account until then. Such an account is blocked (above) until the hub lets it go,
-  and its line says `held by the hub for a quota limit until Thu 23 Oct 12:25, though its
-  windows have room; counted as full until then`. A cooldown for any other reason, or one the
+  quota limit for longer than its spent windows explain: no window its plan limits is spent, or
+  the hub's retry time is more than a minute after the last of their resets (it lands seconds
+  after the reset it names). CLIProxyAPI keeps the cooldown of a quota 429 until the reset that
+  429 named, even when the limit was reset early meanwhile, and refuses the account until then.
+  Such an account is blocked (above) in every window until the hub lets it go, and its line
+  says `held by the hub for a quota limit until Thu 23 Oct 12:25, later than its windows show;
+  counted as full until then`. A cooldown for any other reason, or one the
   hub names no time or reason for, does not block it: the hub routes around a passing error,
   and the account's windows keep their room meanwhile. An account whose read fails counts with its last good reading for up to half an
   hour (without the windows that have reset since), and its line says when that was read

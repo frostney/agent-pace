@@ -391,27 +391,38 @@ function spentLonger(account: HubAccount, lengthS: number, now: number): UsageWi
 }
 
 /**
- * When the hub routes again to an account it holds for a quota limit that no window its plan
- * limits shows spent: until then the hub refuses it, so it cannot use any window either.
- * CLIProxyAPI keeps such a cooldown until the reset its 429 named, even when the limit was
- * reset early meanwhile. Undefined when the hub does not hold it so, or when a window its plan
- * limits is spent, which accounts for the cooldown already.
+ * How much later than the reset of an account's spent window the hub's retry time may be and
+ * still be that reset: CLIProxyAPI's retry time for a quota 429 lands a few seconds after the
+ * reset the account reports (8 to 29 seconds on a live hub's Claude accounts at their weekly
+ * limit, 2 Dec 2026).
+ */
+const HOLD_SLACK_S = 60;
+
+/**
+ * When the hub routes again to an account it holds for a quota limit for longer than its spent
+ * windows explain: no window its plan limits is spent, or the hub's retry time is more than
+ * `HOLD_SLACK_S` after the last of their resets. Until then the hub refuses it, so it cannot
+ * use any window either. CLIProxyAPI keeps such a cooldown until the reset its 429 named, even
+ * when the limit was reset early meanwhile. Undefined when the hub does not hold it so.
  */
 export function heldUntil(account: HubAccount, now: number): number | undefined {
   const until = account.coolingUntil;
   if (!account.coolingDown || account.coolingReason !== "quota" || until === null || until <= now) {
     return undefined;
   }
-  const spent = account.windows.some((x) => limitedBy(account, x.name) && x.used >= 100 && x.resetsAt > now);
-  return spent ? undefined : until;
+  const spent = account.windows
+    .filter((x) => limitedBy(account, x.name) && x.used >= 100 && x.resetsAt > now)
+    .map((x) => x.resetsAt);
+  return spent.length > 0 && until <= Math.max(...spent) + HOLD_SLACK_S ? undefined : until;
 }
 
 /**
- * When an account that cannot use a window `lengthS` long now gets it back: when its spent
- * longer window resets, or when the hub stops holding it. Undefined when it is not blocked.
+ * When an account that cannot use a window `lengthS` long now gets it back: when the hub stops
+ * holding it, which is after any spent window resets, or else when its spent longer window
+ * resets. Undefined when it is not blocked.
  */
 function blockedUntil(account: HubAccount, lengthS: number, now: number): number | undefined {
-  return spentLonger(account, lengthS, now)?.resetsAt ?? heldUntil(account, now);
+  return heldUntil(account, now) ?? spentLonger(account, lengthS, now)?.resetsAt;
 }
 
 /**
@@ -467,7 +478,7 @@ function poolLengths(members: readonly HubAccount[]): Map<string, number> {
  *
  * An account whose plan limits a longer window that is spent cannot use this one until that
  * resets, nor can one the hub holds for a quota limit until the hub lets it go (see
- * `heldUntil`): it counts as 100% used, is left out of the mean reset, and gets its room back
+ * `heldUntil`), in any window: it counts as 100% used, is left out of the mean reset, and gets its room back
  * when it is unblocked (see `unblocks`).
  *
  * An account that resets before that mean hands its window back meanwhile: `returns` holds

@@ -1122,7 +1122,7 @@ describe("HubClient", () => {
     expect(out).toContain(
       "  codex 1 (pro): 5h 30% resets Wed 22 Oct 13:25 (in 1.0h) | 7d 50% resets Fri 24 Oct 12:25 (in 48.0h); " +
         "1 banked, next expires Thu 23 Oct 12:25; " +
-        "held by the hub for a quota limit until Thu 23 Oct 12:25, though its windows have room; counted as full until then\n",
+        "held by the hub for a quota limit until Thu 23 Oct 12:25, later than its windows show; counted as full until then\n",
     );
     const json = await c.json("codex");
     const account = ((json.hub as Fields).accounts as Fields[])[0] as Fields;

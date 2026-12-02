@@ -421,7 +421,7 @@ function coolingNote(a: HubAccount, now: number, words: Wording): string | null 
   }
   const held = heldUntil(a, now);
   if (held !== undefined) {
-    return `held by the hub for a quota limit until ${words.at(held)}, though its windows have room; counted as full until then`;
+    return `held by the hub for a quota limit until ${words.at(held)}, later than its windows show; counted as full until then`;
   }
   const until = a.coolingUntil !== null && a.coolingUntil > now ? ` until ${words.at(a.coolingUntil)}` : "";
   return `cooling down on the hub${until}${a.coolingReason === null ? "" : ` (${a.coolingReason})`}`;
