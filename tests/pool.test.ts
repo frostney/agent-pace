@@ -8,9 +8,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assess, type PaceOptions } from "../src/assess.ts";
-import { poolBanked, poolMembers } from "../src/hub.ts";
+import { poolBanked, poolBlocked, poolMembers, poolWindows } from "../src/hub.ts";
 import { recommend } from "../src/plan.ts";
-import { bankedLines, Wording } from "../src/report.ts";
+import { Float } from "../src/python-format.ts";
+import { bankedLines, lanePhrase, Wording } from "../src/report.ts";
 import type { Banked, HubAccount, LaneReading, UsageWindow } from "../src/usage.ts";
 
 const NOW = 1_800_000_000;
@@ -313,5 +314,210 @@ describe("PoolBankedResets", () => {
     options = { ...options, target: 97 };
     const [a] = assess("claude-pool", [day(98, 10)], options, bankedWith(2), null, NOW);
     expect(a?.banked?.action).toBe("fill");
+  });
+});
+
+describe("PoolSpentWeek", () => {
+  /** A Claude window `leftH` from its reset: 5h or 7d. */
+  const win = (name: "5h" | "7d", used: number, leftH: number): UsageWindow => ({
+    name,
+    used,
+    resetsAt: NOW + leftH * H,
+    lengthS: (name === "5h" ? 5 : 168) * H,
+    observedAt: NOW,
+  });
+  const pool = (accounts: HubAccount[]) => ({ url: "https://hub.test", observedAt: NOW, accounts });
+  const both = ["5h", "7d"];
+  // claude 4: a session running; claude 8: its week spent, no session; claude 5 and 6: no 5h limit
+  const four = () => hubAccount("claude 4", [win("5h", 42, 3), win("7d", 63, 135)], both, null);
+  const eight = () => ({ ...hubAccount("claude 8", [win("7d", 100, 132)], both, null), coolingDown: true });
+  const five = () => hubAccount("claude 5", [win("7d", 48, 137)], ["7d"], null);
+  const six = () => hubAccount("claude 6", [win("7d", 0, 160)], ["7d"], null);
+
+  test("an account whose week is spent is full in the 5h, and accounts without a 5h limit serve past it", () => {
+    const [session, week] = poolWindows("claude", pool([four(), eight(), five(), six()]), NOW);
+    // (42 + 100) / 2, resetting with claude 4's session; claude 8's week resets after it
+    expect(session).toEqual({
+      name: "5h",
+      used: 71,
+      resetsAt: NOW + 3 * H,
+      lengthS: 5 * H,
+      observedAt: NOW,
+      othersServe: true,
+    });
+    // every account is in the week's pool: no account outside it serves past it
+    expect([week?.used, week?.othersServe]).toEqual([52.75, undefined]);
+  });
+
+  test("a spent session does not count the week as full", () => {
+    const spent = hubAccount("claude 4", [win("5h", 100, 3), win("7d", 63, 135)], both, null);
+    const [session, week] = poolWindows("claude", pool([spent, five()]), NOW);
+    expect([session?.used, week?.used]).toEqual([100, 55.5]);
+  });
+
+  test("no account without a 5h limit that can serve: the 5h is the pool's to pace", () => {
+    const cooling = { ...five(), coolingDown: true };
+    const spentWeek = hubAccount("claude 6", [win("7d", 100, 20)], ["7d"], null);
+    const [session] = poolWindows("claude", pool([four(), eight(), cooling, spentWeek]), NOW);
+    expect([session?.used, session?.othersServe]).toEqual([71, undefined]);
+  });
+
+  test("a blocked account gets its room back when its week resets, as the limits page counts it", () => {
+    const other = hubAccount("other", [win("5h", 20, 3), win("7d", 30, 100)], both, null);
+    // the week resets in 2h, before the session that has 60% left: 60 of its points come back then
+    const running = hubAccount("running", [win("5h", 40, 4), win("7d", 100, 2)], both, null);
+    expect(poolWindows("claude", pool([other, running]), NOW)[0]).toEqual({
+      name: "5h",
+      used: 60,
+      resetsAt: NOW + 3 * H,
+      lengthS: 5 * H,
+      observedAt: NOW,
+      returns: [[NOW + 2 * H, 30]],
+    });
+    // with the session resetting before the pool, its other 40% comes back at its own reset
+    const soon = hubAccount("other", [win("5h", 20, 4.5), win("7d", 30, 100)], both, null);
+    expect(poolWindows("claude", pool([soon, running]), NOW)[0]?.returns).toEqual([
+      [NOW + 2 * H, 30],
+      [NOW + 4 * H, 20],
+    ]);
+    // the session resets first: all of it comes back with the week
+    const later = hubAccount("later", [win("5h", 40, 1), win("7d", 100, 2)], both, null);
+    expect(poolWindows("claude", pool([other, later]), NOW)[0]?.returns).toEqual([[NOW + 2 * H, 50]]);
+    // a spent session that resets after the week: it comes back with the session
+    const full = hubAccount("full", [win("5h", 100, 2.5), win("7d", 100, 1)], both, null);
+    expect(poolWindows("claude", pool([other, full]), NOW)[0]?.returns).toEqual([[NOW + 2.5 * H, 50]]);
+    // a week that has reset since it was read blocks nothing
+    const reset = hubAccount("reset", [win("7d", 100, -0.1)], both, null);
+    expect(poolWindows("claude", pool([other, reset]), NOW)[0]?.used).toBe(10);
+  });
+
+  test("a window every account is blocked in resets when the first gets its room back", () => {
+    // not a window's length from now, which would move with every reading; a session that
+    // resets before its week does comes back with the week
+    const a = hubAccount("a", [win("5h", 40, 2), win("7d", 100, 30)], both, null);
+    const b = hubAccount("b", [win("7d", 100, 50)], both, null);
+    const [session] = poolWindows("claude", pool([a, b]), NOW);
+    expect([session?.used, session?.resetsAt, session?.returns]).toEqual([100, NOW + 30 * H, undefined]);
+    // an idle account that could start a session keeps the window's length from now
+    const idle = hubAccount("idle", [win("7d", 10, 50)], both, null);
+    expect(poolWindows("claude", pool([a, idle]), NOW)[0]?.resetsAt).toBe(NOW + 5 * H);
+  });
+
+  test("the accounts a spent week blocks, and in which windows", () => {
+    expect(poolBlocked(pool([four(), eight(), five(), six()]), NOW)).toEqual(["claude 8\u00005h"]);
+    // a spent session blocks nothing, and a week not quite spent neither
+    const spentSession = hubAccount("claude 4", [win("5h", 100, 3), win("7d", 63, 135)], both, null);
+    const almost = hubAccount("claude 8", [win("7d", 99, 132)], both, null);
+    expect(poolBlocked(pool([spentSession, almost]), NOW)).toEqual([]);
+  });
+
+  test("a window others serve past paces nothing and binds no lanes", () => {
+    // 71% at 18%/h with 3h left would say slow down; claude 5 and 6 keep the hub serving
+    writeFileSync(
+      join(state, "claude-pool-5h.csv"),
+      `${NOW - 1800},62.0,${NOW + 3 * H}\r\n${NOW - 900},66.5,${NOW + 3 * H}\r\n${NOW},71.0,${NOW + 3 * H}\r\n`,
+    );
+    const session = { ...win("5h", 71, 3), othersServe: true };
+    const week = win("7d", 50, 100);
+    const [a, b] = assess("claude-pool", [session, week], options, null, lanes(2), NOW);
+    expect([a?.ratePerHour, a?.projectedAtReset]).toEqual([18, 125]);
+    expect([a?.status, a?.target, a?.laneKeep, a?.laneBinding, a?.evenPacePerDay, a?.othersServe]).toEqual([
+      "info",
+      null,
+      null,
+      false,
+      null,
+      true,
+    ]);
+    expect(a?.note).toBe("accounts without a 5h limit keep the hub serving");
+    expect([b?.laneBinding, b?.othersServe]).toEqual([true, false]);
+    // on pace to run out with no per-lane burn known, it is not given a headroom of 0
+    expect(assess("claude-pool", [session, week], options, null, null, NOW)[0]?.laneHeadroom).toBeNull();
+    // full, it does not take the lanes from a week with room
+    const roomy = assess(
+      "claude-pool",
+      [{ ...session, used: 100 }, win("7d", 20, 100)],
+      options,
+      null,
+      lanes(2),
+      NOW,
+    );
+    expect([roomy[0]?.laneBinding, roomy[1]?.laneBinding]).toEqual([false, true]);
+    expect(lanePhrase(roomy)).not.toContain("no lane headroom");
+    // plan does not route work away from Claude for it, even at its limit
+    const codex = assess("codex", [win("7d", 10, 100)], options, null, null, NOW);
+    const plan = (claude: UsageWindow) =>
+      recommend(
+        { claude: assess("claude-pool", [claude, week], options, null, null, NOW), codex },
+        {},
+        10,
+        new Wording("UTC"),
+        new Set(["claude"]),
+      );
+    expect(plan({ ...session, used: 100 })[2]).not.toContain("5h at 100%");
+    expect(plan(win("5h", 100, 3))).toEqual(["codex", false, "Claude 5h at 100%: route work to Codex"]);
+  });
+
+  test("a pool whose week nears its limit is paced by the week when others serve past the 5h", () => {
+    // 95% with 20h left at 95 / 148 = 0.64%/h ends past 100%: the reserve would pace the week
+    // through the 5h's cap, but the 5h paces nothing, so the week keeps its own target and verdict
+    const session = { ...win("5h", 50, 3), othersServe: true };
+    const [a, b] = assess("claude-pool", [session, win("7d", 95, 20)], options, null, null, NOW);
+    expect([a?.status, a?.target]).toEqual(["info", null]);
+    expect([b?.status, b?.target === null, b?.laneBinding]).toEqual(["over", false, true]);
+    // with --plan even as well
+    const even = assess(
+      "claude-pool",
+      [session, win("7d", 95, 20)],
+      { ...options, plan: "even" },
+      null,
+      null,
+      NOW,
+    );
+    expect([even[1]?.status, even[1]?.target === null]).toEqual(["over", false]);
+  });
+
+  test("a week others serve past caps no 5h, under the even plan or at its reserve", () => {
+    // paired readings make 1 point of 5h cost 0.1 of 7d: at 96% the week would cap the 5h at 56%
+    writeFileSync(
+      join(state, "claude-pool-5h.csv"),
+      `${NOW - 1800},40.0,${NOW + 3 * H}\r\n${NOW - 600},50.0,${NOW + 3 * H}\r\n`,
+    );
+    writeFileSync(
+      join(state, "claude-pool-7d.csv"),
+      `${NOW - 1800},95.0,${NOW + 20 * H}\r\n${NOW - 600},96.0,${NOW + 20 * H}\r\n`,
+    );
+    const week = { ...win("7d", 96, 20), othersServe: true };
+    const capped = assess("claude-pool", [win("5h", 50, 3), win("7d", 96, 20)], options, null, null, NOW);
+    expect([capped[0]?.target, capped[0]?.note?.startsWith("capped by 7d")]).toEqual([56, true]);
+    for (const plan of ["fill", "even"] as const) {
+      const [a, b] = assess("claude-pool", [win("5h", 50, 3), week], { ...options, plan }, null, null, NOW);
+      expect([plan, a?.target instanceof Float ? a.target.value : a?.target, a?.note, b?.status]).toEqual([
+        plan,
+        100,
+        null,
+        "info",
+      ]);
+    }
+  });
+
+  test("a pool whose every window others serve past never says to route work elsewhere", () => {
+    const session = { ...win("5h", 100, 3), othersServe: true };
+    const res = assess(
+      "claude-pool",
+      [session, { ...win("7d", 40, 100), othersServe: true }],
+      options,
+      null,
+      null,
+      NOW,
+    );
+    expect(lanePhrase(res)).toBe("no lane headroom: start nothing new, but keep 1 lane running");
+  });
+
+  test("a reset banked on a window others serve past keeps its advice", () => {
+    const banked: Banked = { count: 1, credits: [{ expiresAt: NOW + 48 * H, title: null, clears: ["5h"] }] };
+    const session = { ...win("5h", 50, 3), othersServe: true };
+    const [a] = assess("claude-pool", [session, win("7d", 50, 100)], options, banked, null, NOW);
+    expect([a?.othersServe, a?.target, a?.banked?.action]).toEqual([false, 100, "fill"]);
   });
 });

@@ -348,8 +348,18 @@ window in percent and `t` the time that window resets:
   five hours) counts as 0%. An account whose plan has no such limit (a Claude plan with no
   session limit, as the hub's `limits` says from agent-pace 5.2) is not in that window's pool
   at all; with a hub that does not say, every account counts in every window.
-- **reset** = Σ c·t / Σ c over the accounts with that window running; now plus the window's
-  length if none has it running. The hours left are to that time.
+- **Blocked:** an account whose plan limits a longer window that is spent (its week at 100%)
+  cannot use this one until that resets, since no session starts meanwhile: it counts as 100%,
+  as the hub's limits page counts it. A spent session never counts the week as full. Its room
+  comes back when the week resets: all of it, unless its session resets later; then what the
+  session has left comes back with the week and the rest when the session resets (all of it
+  then, if the session is spent). Each counts as an account handing its window back, below.
+- **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked. When
+  every account is blocked, the time the first gets its room back; otherwise, when none has it
+  running, now plus the window's length. The hours left are to that time.
+
+A window shows only while an account in the pool reports it running: with no session running
+on any account, the pool has no 5h line, though the hub's limits page shows one.
 
 If every account in the pool has the window running and burns the same share of its own
 capacity each hour, account `i` ends its window at `u_i + r·h_i`, and the capacity-weighted
@@ -383,8 +393,20 @@ same.
   measured again from there. It is no end of the pool's window, so a pool never says "window
   reset", and `previous_window_ended_at` is null. When an account joins or leaves the pool, or
   its weight changes, or its plan gains or loses a window's limit, or an account starts or
-  stops standing in with an older reading, the pool's use moves by more than anything burned: the pool's history starts over then (the accounts and shares of the last reading are kept in
-  `<source>-pool-members`), and the rate is measured afresh.
+  stops standing in with an older reading, the pool's use moves by more than anything burned:
+  the pool's history starts over then (the accounts and shares of the last reading are kept in
+  `<source>-pool-members`), and the rate is measured afresh. When a spent week starts or stops
+  blocking an account, only the windows it blocks jump, so only their history starts over (the
+  blocked accounts follow the members in the same file, after a blank line).
+- **Others serve:** when an account in the pool whose plan has no such limit can serve now (it
+  is not cooling down and no window its plan limits is spent), the hub routes to it once the
+  window's pool runs out, so running out stops no work. That window then paces nothing: no target, no
+  verdict, and it binds the lanes only when every window is served past (`status` `info`,
+  `target` null; its lane headroom is still reported, and its being full never says to route
+  work elsewhere), and its line says
+  `[accounts without a 5h limit keep the hub serving]` after its use, rate and `runs out in`.
+  The lanes and the alerts (`--alerts-only`, `--notify`) go by the other windows, and `plan`
+  does not count it as full. A reset banked on the window keeps its advice.
 - **Banked resets** of the accounts in the pool are the pool's: with one banked, the pool is
   paced as a window with a reset banked (see [Banked resets](#banked-resets)): it aims at 100%
   with no `--reserve` taper and no `slow down`, because when the pool runs out a reset refills

@@ -52,8 +52,9 @@ async function pace(source: Source, options: Options, host: Host): Promise<numbe
         const due = res.some(
           (x) => x.banked && (x.banked.action === "redeem" || x.banked.action === "redeem-anyway"),
         );
-        // "room left" is no nudge to add work when there is no room for another lane
-        const lead = res[0];
+        // "room left" is no nudge to add work when there is no room for another lane; a hub pool's
+        // window that others serve past paces nothing, so the next one leads
+        const lead = res.find((x) => !x.othersServe) ?? res[0];
         const alert =
           lead?.status === "over" || (lead?.status === "under" && laneSummary(res)[0] !== 0) || due;
         const extra = noteLines(source, res, reading, words);
@@ -63,7 +64,8 @@ async function pace(source: Source, options: Options, host: Host): Promise<numbe
         const line = render(source, res, host.now(), host.timeZone, readingName(source, reading));
         const lines = [...messages, ...(!options.alertsOnly || alert ? [line, ...extra, ...accounts] : [])];
         host.stdout(lines.map((l) => `${l}\n`).join(""));
-        // alerts follow the shortest window, the one agents are paced by; longer ones ride along in the line
+        // alerts follow the shortest window that paces, the one agents are paced by; longer ones ride
+        // along in the line
         if (options.notify && (messages.length > 0 || alert)) {
           // the pool's line speaks for the hub; its account lines stay out of the alert
           notify(options.notify, [...messages, line, ...extra].join(" "), host);

@@ -1160,6 +1160,115 @@ describe("HubClient", () => {
     expect(out).toStartWith("12:25 claude pool (2 of 3 accounts): 5h 40% ");
   });
 
+  /**
+   * The Claude pool on 2 Dec 2026, as the hub's limits page read it: two accounts whose plans
+   * limit the 5h (one with a session running, one whose week is spent and has none) and two
+   * whose plans do not.
+   */
+  function weekSpentPool(): void {
+    const file = (n: number, extra: Fields = {}): Fields => ({
+      id: `claude-${n}.json`,
+      auth_index: `k${n}`,
+      name: `claude-${n}.json`,
+      provider: "claude",
+      disabled: false,
+      note: `claude ${n}`,
+      ...extra,
+    });
+    cliproxy.files = [file(4), file(5), file(6), file(8, { unavailable: true })];
+    const week = (used: number, h: number) => ({ utilization: used, resets_at: iso(NOW + h * 3600) });
+    cliproxy.answers = {
+      k4: { [USAGE_URL]: [200, { five_hour: week(42, 3), seven_day: week(63, 135) }] },
+      k5: { [USAGE_URL]: [200, { five_hour: null, seven_day: week(48, 137) }] },
+      k6: { [USAGE_URL]: [200, { five_hour: null, seven_day: week(0, 160) }] },
+      k8: {
+        [USAGE_URL]: [200, { five_hour: { utilization: 0, resets_at: null }, seven_day: week(100, 132) }],
+      },
+    };
+  }
+
+  test("an account whose week is spent counts as full in the pool's 5h, which others keep serving past", async () => {
+    connect();
+    claudeClient();
+    weekSpentPool();
+    // the 5h pool burned 18%/h over the last half hour: it runs out in ~1.6h, before claude 4's
+    // session resets in 3h, but claude 5 and 6 have no 5h limit and keep the hub serving
+    writeFileSync(
+      join(c.state, "claude-pool-5h.csv"),
+      `${NOW - 1800},62.0,${NOW + 3 * 3600}\r\n${NOW - 900},66.5,${NOW + 3 * 3600}\r\n`,
+    );
+    const [out, err] = await c.runPace("claude");
+    expect(err).toBe("");
+    // (42 + 100) / 2 = 71% used, as the hub's limits page says (29% left), not (42 + 0) / 2; the
+    // 5h says no slow down and binds no lanes, the week does
+    expect(out.split("\n")[0]).toBe(
+      "12:25 claude pool (4 accounts): 5h 71% 18.0%/h 3.0h left, runs out in ~1.6h " +
+        "[accounts without a 5h limit keep the hub serving] | " +
+        "7d 53% 2.0%/h (window avg) 141.0h left, runs out in ~24.2h (0.7%/h lands on 100.0%) " +
+        "-> slow down: keep 1 lane running, start nothing new",
+    );
+    const windows = (await c.json("claude")).windows as Fields[];
+    expect(windows.map((w) => [w.window, w.used, w.status, w.target, w.lane_binding])).toEqual([
+      ["5h", 71.0, "info", null, false],
+      ["7d", 52.75, "over", 100.0, true],
+    ]);
+    // the week leads the alerts: its slow down alerts, though the 5h says nothing
+    const [alerts] = await c.runPace("claude", "--alerts-only");
+    expect(alerts).toStartWith("12:25 claude pool (4 accounts): 5h 71% ");
+  });
+
+  test("a week that starts blocking an account's 5h starts only the 5h's history over", async () => {
+    connect();
+    claudeClient();
+    weekSpentPool();
+    const k8 = cliproxy.answers.k8 as Record<string, [number, unknown]>;
+    const spent = k8[USAGE_URL] as [number, unknown];
+    k8[USAGE_URL] = [
+      200,
+      {
+        five_hour: { utilization: 0, resets_at: null },
+        seven_day: { utilization: 99, resets_at: iso(NOW + 132 * 3600) },
+      },
+    ];
+    c.clock = NOW - 120;
+    await c.runPace("claude");
+    k8[USAGE_URL] = spent;
+    connect();
+    c.clock = NOW;
+    await c.runPace("claude");
+    // the 5h jumped from 21% to 71%: its history starts over; the week's goes on
+    expect(readFileSync(join(c.state, "claude-pool-5h.csv"), "utf8")).toBe(
+      `${NOW},71.0,${NOW + 3 * 3600}\r\n`,
+    );
+    expect(readFileSync(join(c.state, "claude-pool-7d.csv"), "utf8").split("\r\n")).toHaveLength(3);
+    expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).toEndWith("\n\nclaude 8\u00005h");
+  });
+
+  test("a week that stops blocking an account's 5h starts only the 5h's history over", async () => {
+    connect();
+    claudeClient();
+    weekSpentPool();
+    c.clock = NOW - 120;
+    await c.runPace("claude");
+    // claude 8's week resets: its 5h is all there again
+    const k8 = cliproxy.answers.k8 as Record<string, [number, unknown]>;
+    k8[USAGE_URL] = [
+      200,
+      {
+        five_hour: { utilization: 0, resets_at: null },
+        seven_day: { utilization: 0, resets_at: iso(NOW + 168 * 3600) },
+      },
+    ];
+    connect();
+    c.clock = NOW;
+    await c.runPace("claude");
+    expect(readFileSync(join(c.state, "claude-pool-5h.csv"), "utf8")).toBe(
+      `${NOW},21.0,${NOW + 3 * 3600}\r\n`,
+    );
+    expect(readFileSync(join(c.state, "claude-pool-7d.csv"), "utf8").split("\r\n")).toHaveLength(3);
+    expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).not.toContain("\n\n");
+  });
+
   test("plan reads both pools", async () => {
     connect();
     claudeClient();

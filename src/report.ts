@@ -42,7 +42,14 @@ export function lanePhrase(res: readonly WindowAssessment[]): string {
     // no room for another lane is no reason to stop the ones running, or the last one; only a
     // plan at its limit (nothing banked, no credits) cannot run one until it resets
     const binding = res.find((x) => x.laneBinding);
-    if (!paid && binding && binding.used >= 100 && (!binding.banked || binding.banked.action === "wait")) {
+    // (a hub pool's window that others serve past stops no work: the hub routes to them)
+    if (
+      !paid &&
+      binding &&
+      binding.used >= 100 &&
+      !binding.othersServe &&
+      (!binding.banked || binding.banked.action === "wait")
+    ) {
       return "no lane headroom: at its limit until it resets, route work elsewhere";
     }
     const active = res[0]?.activeLanes ?? 0;

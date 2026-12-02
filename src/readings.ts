@@ -6,7 +6,7 @@ import { codexReading } from "./codex.ts";
 import { withLock } from "./file-lock.ts";
 import { CREDITS_LOG, logPath, read, record } from "./history.ts";
 import type { Host } from "./host.ts";
-import { hubLogin, hubReading, poolBanked, poolMembers, poolWindows } from "./hub.ts";
+import { hubLogin, hubReading, poolBanked, poolBlocked, poolMembers, poolWindows } from "./hub.ts";
 import { laneReading } from "./lanes.ts";
 import { dumps, float, isRecord, type Json } from "./python-json.ts";
 import { tokenReading } from "./token-ledger.ts";
@@ -217,29 +217,47 @@ async function readCodex(state: string, host: Host): Promise<ReadingWithLanes> {
 /**
  * Starts the pool's history over when its accounts or their shares changed since the last
  * reading (`<source>-pool-members`): an account joining or leaving moves the pool's use by more
- * than it burned, which the history would read as burn.
+ * than it burned, which the history would read as burn. An account a spent longer window starts
+ * or stops blocking moves only the windows it is blocked in, so only theirs start over; the
+ * blocked accounts follow the members in the same file, after a blank line.
  */
-function keepPoolMembers(state: string, source: Source, pool: HubPool): void {
+function keepPoolMembers(state: string, source: Source, pool: HubPool, now: number): void {
   const path = join(state, `${source}-pool-members`);
   const members = poolMembers(pool);
+  const blocked = poolBlocked(pool, now);
+  const text = blocked.length > 0 ? `${members}\n\n${blocked.join("\n")}` : members;
   let before: string | null = null;
   try {
     before = readFileSync(path, "utf8");
   } catch {
     before = null;
   }
-  if (before === members) {
+  if (before === text) {
     return;
   }
   mkdirSync(state, { recursive: true });
   if (before !== null) {
+    const split = before.indexOf("\n\n");
+    const membersBefore = split < 0 ? before : before.slice(0, split);
+    const blockedBefore = split < 0 ? [] : before.slice(split + 2).split("\n");
+    // the windows an account started or stopped being blocked in; every window when the members changed
+    const moved = new Set(
+      [
+        ...blocked.filter((b) => !blockedBefore.includes(b)),
+        ...blockedBefore.filter((b) => !blocked.includes(b)),
+      ].map((b) => b.slice(b.lastIndexOf("\u0000") + 1)),
+    );
     for (const name of readdirSync(state)) {
-      if (name.startsWith(`${source}-pool-`) && name.endsWith(".csv")) {
+      const window =
+        name.startsWith(`${source}-pool-`) && name.endsWith(".csv")
+          ? name.slice(`${source}-pool-`.length, -4)
+          : null;
+      if (window !== null && (membersBefore !== members || moved.has(window))) {
         rmSync(join(state, name), { force: true });
       }
     }
   }
-  writeFileSync(path, members);
+  writeFileSync(path, text);
 }
 
 /**
@@ -247,8 +265,9 @@ function keepPoolMembers(state: string, source: Source, pool: HubPool): void {
  * (`<source>-pool-<window>.csv`); the lanes are this machine's, as without a hub.
  */
 async function readPool(source: Source, pool: HubPool, state: string, host: Host): Promise<ReadingWithLanes> {
-  const windows = poolWindows(source, pool, host.now());
-  keepPoolMembers(state, source, pool);
+  const now = host.now();
+  const windows = poolWindows(source, pool, now);
+  keepPoolMembers(state, source, pool, now);
   for (const w of windows) {
     record(state, `${source}-pool`, w, 60); // the hub caches a minute: at most a row a minute
   }

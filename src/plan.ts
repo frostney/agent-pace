@@ -26,11 +26,12 @@ type Errors = Partial<Record<Source, string>>;
 /**
  * The most-used window at or past 100 - reserve with no reset to spend on it; null if there is
  * none. A window at its limit that resets on its own soon (the reset stays banked) counts as full.
+ * A hub pool's window that accounts without its limit keep serving past does not.
  */
 function tight(res: readonly WindowAssessment[], reserve: number): WindowAssessment | null {
   let hottest: WindowAssessment | null = null;
   for (const a of res) {
-    if (a.used >= 100 - reserve && !(a.banked && a.banked.action !== "wait")) {
+    if (a.used >= 100 - reserve && !a.othersServe && !(a.banked && a.banked.action !== "wait")) {
       if (hottest === null || a.used > hottest.used) {
         hottest = a;
       }

@@ -117,6 +117,12 @@ export interface WindowAssessment extends LanePlan {
    * the way: the hours until it does. Null otherwise. Not in --json.
    */
   readonly dryHours: number | null;
+  /**
+   * A hub pool's window that accounts without its limit keep serving past (and no reset is
+   * banked on): it paces nothing, so it has no target, no verdict and no say in the lanes.
+   * Not in --json.
+   */
+  readonly othersServe: boolean;
 }
 
 /** The points a hub pool's window gets back by `until` from accounts that reset first; 0 for any other window. */
@@ -662,8 +668,11 @@ export function redeeming(bank: BankAdvice | null): boolean {
  * With every window unmeasured the source is unmeasured.
  */
 function bindingLane(out: readonly WindowAssessment[], roomy: ReadonlySet<string>): WindowAssessment {
-  const notRedeeming = out.filter((a) => !redeeming(a.banked));
-  const live = notRedeeming.length > 0 ? notRedeeming : out;
+  // a hub pool's window that others serve past stops no work when it runs out
+  const pacing = out.filter((a) => !a.othersServe);
+  const paced = pacing.length > 0 ? pacing : out;
+  const notRedeeming = paced.filter((a) => !redeeming(a.banked));
+  const live = notRedeeming.length > 0 ? notRedeeming : paced;
   const known = live.filter((a) => a.laneHeadroom !== null);
   const full = known.filter((a) => a.laneHeadroom === 0);
   const lastFull = full.at(-1);
@@ -761,6 +770,9 @@ export function assess(
   const long = windows.length > 1 ? (windows.at(-1) as UsageWindow) : null;
   let plan = options.plan;
   const banks = new Map(windows.map((w) => [w.name, bankedFor(banked, windows, w, now)]));
+  // a hub pool's window that accounts without its limit keep serving past paces nothing: when it
+  // runs out the hub routes to them (a reset banked on it keeps its advice)
+  const servedPast = (w: UsageWindow) => w.othersServe === true && !banks.get(w.name);
   if (
     plan === "fill" &&
     long !== null &&
@@ -782,7 +794,8 @@ export function assess(
     const leftH = Math.max(0, (w.resetsAt - now) / 3600);
     let target: number | Float | null = new Float(options.target);
     let note: string | null = null;
-    if (plan === "even" && long !== null && w === short) {
+    // (a long window others serve past caps nothing: it paces nothing itself)
+    if (plan === "even" && long !== null && w === short && !servedPast(long)) {
       const k = costRatio(r, rowsOf(long));
       if (k) {
         const windowsLeft = Math.max(1, (long.resetsAt - now) / short.lengthS);
@@ -794,8 +807,13 @@ export function assess(
         }
       }
     }
-    if (plan === "even" && long !== null && w === long) {
+    if (plan === "even" && long !== null && w === long && !servedPast(short)) {
       target = null; // the long window is paced through the short window's cap
+    }
+    const served = servedPast(w);
+    if (served) {
+      target = null;
+      note = `accounts without a ${w.name} limit keep the hub serving`;
     }
     // a pool's accounts that reset before it hand back what they used
     const back = returnedBy(w, w.resetsAt);
@@ -898,6 +916,7 @@ export function assess(
     } else if (
       lane.laneHeadroom === null &&
       !bank &&
+      !served &&
       projected !== null &&
       (projected > 100 || (dryH !== null && dryH < leftH))
     ) {
@@ -916,7 +935,7 @@ export function assess(
       rateNeededForTarget: needed === null ? null : roundTo(needed, 1),
       status,
       note,
-      evenPacePerDay: target === null ? roundTo(even, 1) : null,
+      evenPacePerDay: target === null && !served ? roundTo(even, 1) : null,
       previousWindowEndedAt: previous === null ? null : previous[1],
       banked: bank,
       ...lane,
@@ -926,6 +945,7 @@ export function assess(
       credits: null,
       laneKeep,
       dryHours: dryH !== null && dryH < leftH ? dryH : null,
+      othersServe: served,
     });
     if (farBelow(w, aim, runningH, now)) {
       roomy.add(w.name);

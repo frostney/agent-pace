@@ -16,6 +16,11 @@ export interface UsageWindow {
    * window does, handing back at least the points it has used (as points of the pool).
    */
   readonly returns?: readonly (readonly [at: number, points: number])[];
+  /**
+   * A hub pool's window only: an account in the pool whose plan has no such limit can serve
+   * now, so the hub keeps serving when this window runs out.
+   */
+  readonly othersServe?: boolean;
 }
 
 /** A banked reset. `clears` names the windows it refills; null for a Codex reset, which clears all. */
