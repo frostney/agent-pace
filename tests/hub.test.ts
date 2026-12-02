@@ -1212,6 +1212,9 @@ describe("HubClient", () => {
       ["5h", 71.0, "info", null, false],
       ["7d", 52.75, "over", 100.0, true],
     ]);
+    // the week leads the alerts: its slow down alerts, though the 5h says nothing
+    const [alerts] = await c.runPace("claude", "--alerts-only");
+    expect(alerts).toStartWith("12:25 claude pool (4 accounts): 5h 71% ");
   });
 
   test("plan reads both pools", async () => {

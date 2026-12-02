@@ -397,8 +397,8 @@ same.
   pool runs out, so running out stops no work. That window then paces nothing: no target, no
   verdict and no say in the lanes (`status` `info`, `target` null), and its line says
   `[accounts without a 5h limit keep the hub serving]` after its use, rate and `runs out in`.
-  The lanes go by the other windows, and `plan` does not count it as full. A reset banked on
-  the window keeps its advice.
+  The lanes and the alerts (`--alerts-only`, `--notify`) go by the other windows, and `plan`
+  does not count it as full. A reset banked on the window keeps its advice.
 - **Banked resets** of the accounts in the pool are the pool's: with one banked, the pool is
   paced as a window with a reset banked (see [Banked resets](#banked-resets)): it aims at 100%
   with no `--reserve` taper and no `slow down`, because when the pool runs out a reset refills
