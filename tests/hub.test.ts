@@ -1217,6 +1217,33 @@ describe("HubClient", () => {
     expect(alerts).toStartWith("12:25 claude pool (4 accounts): 5h 71% ");
   });
 
+  test("a week that starts blocking an account's 5h starts only the 5h's history over", async () => {
+    connect();
+    claudeClient();
+    weekSpentPool();
+    const k8 = cliproxy.answers.k8 as Record<string, [number, unknown]>;
+    const spent = k8[USAGE_URL] as [number, unknown];
+    k8[USAGE_URL] = [
+      200,
+      {
+        five_hour: { utilization: 0, resets_at: null },
+        seven_day: { utilization: 99, resets_at: iso(NOW + 132 * 3600) },
+      },
+    ];
+    c.clock = NOW - 120;
+    await c.runPace("claude");
+    k8[USAGE_URL] = spent;
+    connect();
+    c.clock = NOW;
+    await c.runPace("claude");
+    // the 5h jumped from 21% to 71%: its history starts over; the week's goes on
+    expect(readFileSync(join(c.state, "claude-pool-5h.csv"), "utf8")).toBe(
+      `${NOW},71.0,${NOW + 3 * 3600}\r\n`,
+    );
+    expect(readFileSync(join(c.state, "claude-pool-7d.csv"), "utf8").split("\r\n")).toHaveLength(3);
+    expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).toEndWith("\n\nclaude 8\u00005h");
+  });
+
   test("plan reads both pools", async () => {
     connect();
     claudeClient();
@@ -1325,7 +1352,7 @@ describe("HubClient", () => {
     expect(out).toStartWith("12:25 claude pool (1 of 3 accounts): 5h 40% ? ");
     expect(readFileSync(join(c.state, "claude-pool-5h.csv"), "utf8")).toBe(`${NOW},40.0,${NOW + 7200}\r\n`);
     expect(readFileSync(join(c.state, "claude-pool-members"), "utf8")).toBe(
-      "work\u00003\u0000fresh\u00005h,7d\u0000",
+      "work\u00003\u0000fresh\u00005h,7d",
     );
   });
 

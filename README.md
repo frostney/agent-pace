@@ -352,7 +352,8 @@ window in percent and `t` the time that window resets:
   cannot use this one until that resets, since no session starts meanwhile: it counts as 100%,
   as the hub's limits page counts it. A spent session never counts the week as full. Its room
   comes back when the week resets (all of it, or what its session has left if that resets
-  later), which counts as an early reset below.
+  later), which counts as an early reset below. With every account in the window blocked, the
+  window resets when the first gets its room back.
 - **reset** = Σ c·t / Σ c over the accounts with that window running and not blocked; now plus
   the window's length if none has. The hours left are to that time.
 
@@ -388,13 +389,14 @@ same.
   measured again from there. It is no end of the pool's window, so a pool never says "window
   reset", and `previous_window_ended_at` is null. When an account joins or leaves the pool, or
   its weight changes, or its plan gains or loses a window's limit, or an account starts or
-  stops standing in with an older reading, or a spent week starts or stops blocking an
-  account's session, the pool's use moves by more than anything burned: the pool's history
-  starts over then (the accounts and shares of the last reading are kept in
-  `<source>-pool-members`), and the rate is measured afresh.
+  stops standing in with an older reading, the pool's use moves by more than anything burned:
+  the pool's history starts over then (the accounts and shares of the last reading are kept in
+  `<source>-pool-members`), and the rate is measured afresh. When a spent week starts or stops
+  blocking an account, only the windows it blocks jump, so only their history starts over (the
+  blocked accounts follow the members in the same file, after a blank line).
 - **Others serve:** when an account in the pool whose plan has no such limit can serve now (it
-  is not cooling down and none of its windows is spent), the hub routes to it once the window's
-  pool runs out, so running out stops no work. That window then paces nothing: no target, no
+  is not cooling down and no window its plan limits is spent), the hub routes to it once the
+  window's pool runs out, so running out stops no work. That window then paces nothing: no target, no
   verdict and no say in the lanes (`status` `info`, `target` null), and its line says
   `[accounts without a 5h limit keep the hub serving]` after its use, rate and `runs out in`.
   The lanes and the alerts (`--alerts-only`, `--notify`) go by the other windows, and `plan`

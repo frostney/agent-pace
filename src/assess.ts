@@ -770,12 +770,16 @@ export function assess(
   const long = windows.length > 1 ? (windows.at(-1) as UsageWindow) : null;
   let plan = options.plan;
   const banks = new Map(windows.map((w) => [w.name, bankedFor(banked, windows, w, now)]));
+  // a hub pool's window that accounts without its limit keep serving past paces nothing: when it
+  // runs out the hub routes to them (a reset banked on it keeps its advice)
+  const servedPast = (w: UsageWindow) => w.othersServe === true && !banks.get(w.name);
   if (
     plan === "fill" &&
     long !== null &&
     options.reserve > 0 &&
     long.used >= 100 - options.reserve &&
-    !banks.get(long.name)
+    !banks.get(long.name) &&
+    !servedPast(long)
   ) {
     plan = "even"; // the long window is down to its reserve: stop filling short windows, make the rest last
   }
@@ -803,12 +807,10 @@ export function assess(
         }
       }
     }
-    if (plan === "even" && long !== null && w === long) {
+    if (plan === "even" && long !== null && w === long && !servedPast(short)) {
       target = null; // the long window is paced through the short window's cap
     }
-    // a hub pool's window that accounts without its limit keep serving past paces nothing: when
-    // it runs out the hub routes to them (a reset banked on it keeps its advice)
-    const served = w.othersServe === true && !banks.get(w.name);
+    const served = servedPast(w);
     if (served) {
       target = null;
       note = `accounts without a ${w.name} limit keep the hub serving`;

@@ -388,15 +388,20 @@ function spentLonger(account: HubAccount, lengthS: number, now: number): UsageWi
 
 /**
  * When an account blocked by a spent longer window gets room in this window back, and how much
- * of its own window, [when, percent]: all of it when the longer window resets, unless this one
- * resets later; then all of it at this one's reset if it is spent too, else what it has left at
- * the longer one's reset.
+ * of its own window, [when, percent] in order: all of it when the longer window resets, unless
+ * this one resets later; then all of it at this one's reset if it is spent too, else what it has
+ * left at the longer one's reset and the rest at its own.
  */
-function unblocks(own: UsageWindow | undefined, spent: UsageWindow): [number, number] {
+function unblocks(own: UsageWindow | undefined, spent: UsageWindow): [number, number][] {
   if (own === undefined || own.resetsAt <= spent.resetsAt) {
-    return [spent.resetsAt, 100];
+    return [[spent.resetsAt, 100]];
   }
-  return own.used >= 100 ? [own.resetsAt, 100] : [spent.resetsAt, 100 - own.used];
+  return own.used >= 100
+    ? [[own.resetsAt, 100]]
+    : [
+        [spent.resetsAt, 100 - own.used],
+        [own.resetsAt, own.used],
+      ];
 }
 
 /**
@@ -474,12 +479,26 @@ export function poolWindows(source: Source, pool: HubPool, now: number): UsageWi
         resetSum += capacity(a) * w.resetsAt;
       }
     }
-    const resetsAt = resetWeight > 0 ? resetSum / resetWeight : now + lengthS;
+    // what each account hands back, and when: its own reset, or when a blocked one unblocks
+    const backs = own.map(({ a, w, spent }) => ({
+      a,
+      backs: spent ? unblocks(w, spent) : w ? [[w.resetsAt, w.used] as [number, number]] : [],
+    }));
+    // with every account blocked the window has room again when the first is unblocked; with
+    // none running, a session started now would end a window's length from now
+    const blocked = own.every((x) => x.spent !== undefined);
+    const resetsAt =
+      resetWeight > 0
+        ? resetSum / resetWeight
+        : blocked
+          ? Math.min(...backs.map((x) => (x.backs[0] as [number, number])[0]))
+          : now + lengthS;
     const returns: [number, number][] = [];
-    for (const { a, w, spent } of own) {
-      const [at, back] = spent ? unblocks(w, spent) : w ? [w.resetsAt, w.used] : [now, 0];
-      if (back > 0 && at > now && at < resetsAt) {
-        returns.push([at, (capacity(a) * back) / total]);
+    for (const { a, backs: list } of backs) {
+      for (const [at, back] of list) {
+        if (back > 0 && at > now && at < resetsAt) {
+          returns.push([at, (capacity(a) * back) / total]);
+        }
       }
     }
     const othersServe = members.some((a) => !limitedBy(a, name) && serves(a, now));
@@ -570,27 +589,36 @@ function accountStates(accounts: readonly HubAccount[]): string {
  * Who is in the pool and with what share, as text: when it changes, the pool's use moves by
  * more than any burn, so its history starts over.
  */
-export function poolMembers(pool: HubPool, now: number): string {
-  const members = pool.accounts.filter(inPool);
-  const lengths = poolLengths(members);
+export function poolMembers(pool: HubPool): string {
   // an account read again after standing in with an older reading moves the pool at once too
   return (
-    members
-      // and so does one whose plan gains or loses a window's limit, and one a spent longer
-      // window starts or stops blocking (it counts as 100% used in the shorter one meanwhile)
-      .map((a) => {
-        const blocked = [...lengths]
-          .filter(([name, length]) => limitedBy(a, name) && spentLonger(a, length, now) !== undefined)
-          .map(([name]) => name)
-          .sort();
-        return (
+    pool.accounts
+      .filter(inPool)
+      // and so does one whose plan gains or loses a window's limit
+      .map(
+        (a) =>
           `${a.label}\u0000${capacity(a)}\u0000${a.detail === null ? "fresh" : "stale"}` +
-          `\u0000${a.limits === null ? "" : a.limits.join(",")}\u0000${blocked.join(",")}`
-        );
-      })
+          `\u0000${a.limits === null ? "" : a.limits.join(",")}`,
+      )
       .sort()
       .join("\n")
   );
+}
+
+/**
+ * The accounts a spent longer window blocks in a pool window, as "label\0window" sorted: when one
+ * starts or stops, that window's use jumps by the account's share, so its history starts over.
+ */
+export function poolBlocked(pool: HubPool, now: number): string[] {
+  const members = pool.accounts.filter(inPool);
+  const lengths = poolLengths(members);
+  return members
+    .flatMap((a) =>
+      [...lengths]
+        .filter(([name, length]) => limitedBy(a, name) && spentLonger(a, length, now) !== undefined)
+        .map(([name]) => `${a.label}\u0000${name}`),
+    )
+    .sort();
 }
 
 /** The pool as the reading's line names it: "claude pool (3 accounts)", "codex pool (1 of 2 accounts)". */
