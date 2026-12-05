@@ -1,4 +1,4 @@
-import { writeSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isatty } from "node:tty";
@@ -20,6 +20,7 @@ export interface Host {
   fetch(url: string, init: RequestInit): Promise<Response>;
   stdout(text: string): void;
   stderr(text: string): void;
+  readStdin?(): string;
   sleep(seconds: number): Promise<void>;
 }
 
@@ -57,6 +58,7 @@ export function systemHost(): Host {
     // watch loop reports ("Broken pipe"), not output dropped while alerts go on.
     stdout: (text) => writeAll(1, text),
     stderr: (text) => writeAll(2, text),
+    readStdin: () => (isatty(0) ? "" : readFileSync(0, "utf8")),
     sleep: (seconds) => {
       if (!(seconds >= 0)) {
         throw new RangeError("sleep length must be non-negative"); // Python's time.sleep

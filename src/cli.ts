@@ -9,6 +9,7 @@ import { parseIntText, stringRepr } from "./python-format.ts";
 import { dumps } from "./python-json.ts";
 import { assessReading, readSource } from "./readings.ts";
 import { accountLines, noteLines, readingName, render, rollovers, sourceJson, Wording } from "./report.ts";
+import { resumeMain } from "./resume.ts";
 import { shellWords } from "./shell-words.ts";
 import type { Source } from "./usage.ts";
 
@@ -116,6 +117,10 @@ export async function main(argv: readonly string[], prog: string, host: Host): P
   if (implied === null && argv[0] === "hub") {
     // the service on a CLIProxyAPI hub; kept out of the sources so their help stays as it was
     return hubMain(argv.slice(1), `${prog} hub`, host);
+  }
+  if (implied === null && argv[0] === "resume") {
+    // thread resume queue and drain; kept out of the sources so their help stays as it was
+    return resumeMain(argv.slice(1), `${prog} resume`, host);
   }
   const parser = new ArgumentParser(prog, implied, terminalColumns(host));
   const parsed = parser.parse(argv, defaultStateDirectory(host.env));

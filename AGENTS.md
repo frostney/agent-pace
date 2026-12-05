@@ -73,6 +73,11 @@ bun bin/agent-pace.ts --help
 - `src/hub.ts` finds a hub client (Claude Code's `settings.json`, Codex's `config.toml`), reads
   the hub and pools its accounts' windows; `src/hub-serve.ts` is `agent-pace hub serve`, the
   service on the hub. The pool's text and `--json` are in `src/report.ts`.
+- `src/resume.ts`, `src/resume-parse.ts` and `src/resume-t3.ts` implement `agent-pace resume`
+  (`enqueue`, `drain`, `status`, `clear`): dispatched before the source parser like `hub`, it
+  queues failed agent turns (from Claude Code's `StopFailure` hook or read-only scans of T3
+  Code's `userdata/statev2.sqlite`) and sends paced `t3 thread send` resumes once parsed resets
+  and provider limits clear.
 - `src/host.ts` is everything taken from the machine (clock, env, fetch, output). Tests pass
   their own host instead of patching globals.
 
@@ -89,5 +94,8 @@ bun bin/agent-pace.ts --help
 - `tests/command.test.ts` covers what the Python suite did not (exit statuses, the usage
   endpoint's error answers, help, `--watch`, `--notify`, a pacing constant); its expectations
   are the Python version's output for the same inputs.
+- `tests/resume.test.ts` covers `agent-pace resume`: reset-time parsing, failure classification,
+  `StopFailure` enqueueing (including non-T3 sessions), paced draining, user-post skipping,
+  backoff, `claude update`, OAuth expiry handoff, and read-only T3 SQLite scanning.
 - The Python version is retired, so a change to `src/assess.ts` is pinned by a test that
   fails without it, as `FAR_BELOW` is in `tests/command.test.ts`.

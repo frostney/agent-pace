@@ -516,6 +516,37 @@ under `/agent-pace`. Its options:
   ever in it; `detail` is the upstream status ("HTTP 401") or what failed. A management API
   that fails answers 502 with what failed; missing key files 503.
 
+## Resuming threads after limit and error endings
+
+`agent-pace resume` drains a per-machine queue of T3 Code threads whose turns ended on usage
+limits, transient API/network errors, outdated client versions, or OAuth expiry:
+
+```sh
+agent-pace resume enqueue                  # read Claude Code StopFailure hook JSON on stdin
+agent-pace resume drain                    # scan local T3 failures and resume ready threads
+agent-pace resume status                   # inspect queued threads and pending OAuth handoffs
+agent-pace resume clear --all              # clear the queue
+```
+
+- **Reset parsing:** waits until the parsed reset time passes — durations for hub 429s
+  (`Retry-After`, `try again in 3m 20s`, `resets in 2h 15m`), clock times for session limits
+  (`resets 5pm (UTC)`, `resets 3:30pm (Europe/Berlin)`), dates for weekly limits (`resets Dec 10,
+  2pm (UTC)`, `resets Aug 8`), and ISO timestamps — combined with `agent-pace`'s live window and
+  hub pool state.
+- **Pacing and safety:** resumes are capped per drain (`--max-per-drain`, default 2) and staggered
+  (`--stagger`, default 30 s) so a burst of threads does not fire at once. Messages carry a
+  `[agent-pace:auto-resume ...]` prefix before `Continue where you left off.` so prompt audits
+  can tell them apart from user prompts. Threads where the user posted since the error, or that
+  are running, archived, deleted, or already resumed, are skipped.
+- **Recovery actions:** transient network and provider errors retry with exponential backoff;
+  client-version errors run `claude update` before resuming; OAuth expiries never loop resumes or
+  write sign-in links into messages, writing a `0600` pending-auth file and invoking
+  `--auth-notify` once per provider until a fresh credential check succeeds.
+- **Providers and known gap:** `drain` reads T3 Code's `userdata/statev2.sqlite` in read-only mode
+  so failed Codex and Antigravity runs are covered alongside Claude Code's `StopFailure` hook.
+  Desktop-app and standalone CLI sessions without a T3 thread ID are recorded as unresumable in
+  `resume-history.jsonl` without failing the hook.
+
 ## Credentials and the endpoints it reads
 
 Claude credentials come from `$CLAUDE_CODE_OAUTH_TOKEN`, then the macOS Keychain item

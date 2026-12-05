@@ -1,0 +1,962 @@
+// Tests for `agent-pace resume`: reset-time parsing (hub 429 durations, session clock times,
+// weekly dates, ISO), error classification, StopFailure hook enqueue (including non-T3 gap),
+// paced draining across bursts, skipping threads where the user posted, backoff retries,
+// `claude update` on client-version errors, OAuth expiry secret-prompt handoff, and read-only
+// T3 SQLite scanning for Claude, Codex, and Antigravity failed runs.
+
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { main } from "../src/cli.ts";
+import type { Host } from "../src/host.ts";
+import {
+  backoffSeconds,
+  classifyFailure,
+  extractSignInUrl,
+  formatResumeMessage,
+  isAutoResumeMessage,
+  parseResetTime,
+} from "../src/resume-parse.ts";
+import { isoUtc } from "../src/time-format.ts";
+import { Case, iso, NOW } from "./harness.ts";
+
+let c: Case;
+
+beforeEach(() => {
+  c = new Case();
+});
+
+afterEach(() => {
+  c.cleanup();
+});
+
+function createT3Db(t3Home: string): Database {
+  const userdata = join(t3Home, "userdata");
+  mkdirSync(userdata, { recursive: true });
+  const db = new Database(join(userdata, "statev2.sqlite"));
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      default_provider TEXT NOT NULL,
+      runtime_mode TEXT NOT NULL,
+      interaction_mode TEXT NOT NULL,
+      active_provider_thread_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      archived_at TEXT,
+      deleted_at TEXT,
+      payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      provider_thread_id TEXT,
+      status TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      completed_at TEXT,
+      payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_run_attempts (
+      attempt_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      attempt_ordinal INTEGER NOT NULL,
+      root_node_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      provider_thread_id TEXT NOT NULL,
+      provider_turn_id TEXT,
+      status TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_provider_session_bindings (
+      provider_session_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      PRIMARY KEY (provider_session_id, thread_id)
+    );
+    CREATE TABLE orchestration_v2_projection_turn_items (
+      turn_item_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      run_id TEXT,
+      node_id TEXT,
+      provider_thread_id TEXT,
+      provider_turn_id TEXT,
+      parent_item_id TEXT,
+      ordinal INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_messages (
+      message_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      run_id TEXT,
+      node_id TEXT,
+      role TEXT NOT NULL,
+      streaming INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+  `);
+  return db;
+}
+
+function makeStubT3(
+  dir: string,
+  logFile: string,
+  options: { showJson?: Record<string, unknown>; failSend?: boolean } = {},
+): string {
+  const path = join(dir, "t3");
+  const showFile = join(dir, "t3-show.json");
+  if (options.showJson) {
+    writeFileSync(showFile, JSON.stringify(options.showJson));
+  }
+  const script = `#!${process.execPath}
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args[0] === "thread" && args[1] === "show") {
+  const threadId = args[args.length - 1];
+  if (existsSync(${JSON.stringify(showFile)})) {
+    const map = JSON.parse(readFileSync(${JSON.stringify(showFile)}, "utf8"));
+    if (map[threadId]) {
+      process.stdout.write(JSON.stringify(map[threadId]) + "\\n");
+      process.exit(0);
+    }
+  }
+  process.stdout.write(JSON.stringify({ thread: { threadId, status: "failed", archived: false }, messages: [] }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "thread" && args[1] === "send") {
+  if (${options.failSend ? "true" : "false"}) {
+    process.stderr.write("t3 server unavailable\\n");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+process.exit(2);
+`;
+  writeFileSync(path, script);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+async function runResume(
+  caseObj: Case,
+  args: readonly string[],
+  extra: { stdin?: string; env?: Record<string, string | undefined>; prog?: string } = {},
+): Promise<{ out: string; err: string; status: number; sleeps: number[] }> {
+  let out = "";
+  let err = "";
+  const sleeps: number[] = [];
+  const base = caseObj.host();
+  const host: Host = {
+    ...base,
+    env: { ...base.env, ...extra.env },
+    stdout: (t) => {
+      out += t;
+    },
+    stderr: (t) => {
+      err += t;
+    },
+    readStdin: () => extra.stdin ?? "",
+    sleep: async (seconds) => {
+      sleeps.push(seconds);
+      caseObj.clock += seconds;
+    },
+  };
+  const status = await main(["resume", ...args], extra.prog ?? "agent-pace", host);
+  return { out, err, status, sleeps };
+}
+
+describe("ResumeParse", () => {
+  test("parses hub 429 durations and Retry-After headers", () => {
+    const t0 = 1765000000;
+    expect(parseResetTime("HTTP 429 Too Many Requests; Retry-After: 120", t0, "UTC")).toEqual({
+      resetAt: t0 + 120,
+      kind: "duration",
+    });
+    expect(parseResetTime("Rate limited, try again in 3m 20s", t0, "UTC")).toEqual({
+      resetAt: t0 + 200,
+      kind: "duration",
+    });
+    expect(parseResetTime("Pool cooling down, resets in 2h 15m", t0, "UTC")).toEqual({
+      resetAt: t0 + 2 * 3600 + 15 * 60,
+      kind: "duration",
+    });
+    expect(parseResetTime("cooldown 45s", t0, "UTC")).toEqual({
+      resetAt: t0 + 45,
+      kind: "duration",
+    });
+  });
+
+  test("parses session clock times and rolls over to next day when already passed", () => {
+    // 2026-12-05T14:00:00Z
+    const t0 = Date.UTC(2026, 11, 5, 14, 0, 0) / 1000;
+    const sameDay = parseResetTime("You've hit your limit · resets 5pm (UTC)", t0, "UTC");
+    expect(sameDay).toEqual({
+      resetAt: Date.UTC(2026, 11, 5, 17, 0, 0) / 1000,
+      kind: "clock",
+    });
+
+    const nextDay = parseResetTime("You've hit your limit · resets 11am (UTC)", t0, "UTC");
+    expect(nextDay).toEqual({
+      resetAt: Date.UTC(2026, 11, 6, 11, 0, 0) / 1000,
+      kind: "clock",
+    });
+
+    // Europe/Berlin in December is CET (UTC+1): 16:30 CET == 15:30 UTC
+    const berlin = parseResetTime("You've hit your limit · resets 4:30pm (Europe/Berlin)", t0, "UTC");
+    expect(berlin).toEqual({
+      resetAt: Date.UTC(2026, 11, 5, 15, 30, 0) / 1000,
+      kind: "clock",
+    });
+
+    const h24 = parseResetTime("Limit reached, resets at 18:15 UTC", t0, "UTC");
+    expect(h24).toEqual({
+      resetAt: Date.UTC(2026, 11, 5, 18, 15, 0) / 1000,
+      kind: "clock",
+    });
+  });
+
+  test("parses weekly dates with or without clock times and year rollover", () => {
+    const t0 = Date.UTC(2026, 11, 5, 14, 0, 0) / 1000;
+    expect(parseResetTime("You've hit your limit · resets Dec 10, 2pm (UTC)", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 10, 14, 0, 0) / 1000,
+      kind: "date",
+    });
+    expect(parseResetTime("resets Dec 10 at 10:03am (UTC)", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 10, 10, 3, 0) / 1000,
+      kind: "date",
+    });
+    expect(parseResetTime("spend limit reached · resets Jan 4", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2027, 0, 4, 0, 0, 0) / 1000,
+      kind: "date",
+    });
+    expect(parseResetTime("resets 10 Dec 14:00 UTC", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 10, 14, 0, 0) / 1000,
+      kind: "date",
+    });
+    expect(parseResetTime("resets 2026-12-10", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 10, 0, 0, 0) / 1000,
+      kind: "date",
+    });
+  });
+
+  test("classifies errors, extracts sign-in URLs, and marks auto-resume prompts", () => {
+    expect(classifyFailure({ error: "rate_limit" })).toBe("rate_limit");
+    expect(classifyFailure({ error: "billing_error", details: "spend limit reached" })).toBe("rate_limit");
+    expect(classifyFailure({ error: "overloaded" })).toBe("rate_limit");
+    expect(classifyFailure({ error: "server_error", details: "HTTP 503" })).toBe("network");
+    expect(
+      classifyFailure({ failureClass: "transport_error", details: "Connection refused (ECONNREFUSED)" }),
+    ).toBe("network");
+    expect(
+      classifyFailure({
+        failureClass: "provider_error",
+        details: "Antigravity stopped this turn because of an error.",
+      }),
+    ).toBe("network");
+    expect(
+      classifyFailure({
+        error: "invalid_request",
+        details: "version_too_old: run `claude update` to upgrade",
+      }),
+    ).toBe("client_version");
+    expect(classifyFailure({ error: "authentication_failed" })).toBe("oauth_expired");
+    expect(classifyFailure({ error: "invalid_request", details: "prompt is too long" })).toBe(
+      "non_retryable",
+    );
+    expect(classifyFailure({ code: "cyberPolicy", details: "flagged for possible cybersecurity risk" })).toBe(
+      "non_retryable",
+    );
+    expect(classifyFailure({ error: "max_output_tokens" })).toBe("max_output_tokens");
+
+    expect(extractSignInUrl("Please sign in at https://example.com/oauth/authorize?code=1.")).toBe(
+      "https://example.com/oauth/authorize?code=1",
+    );
+    const msg = formatResumeMessage("rate_limit", "abc12345");
+    expect(msg).toBe("[agent-pace:auto-resume reason=rate_limit id=abc12345] Continue where you left off.");
+    expect(isAutoResumeMessage(msg)).toBe(true);
+    expect(isAutoResumeMessage("Continue where you left off.")).toBe(false);
+    expect(backoffSeconds(1)).toBe(30);
+    expect(backoffSeconds(2)).toBe(60);
+    expect(backoffSeconds(3)).toBe(120);
+    expect(backoffSeconds(10)).toBe(900);
+  });
+});
+
+describe("ResumeQueueAndDrain", () => {
+  test("StopFailure hook enqueues from stdin and waits until parsed reset passes", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    const hookPayload = JSON.stringify({
+      hook_event_name: "StopFailure",
+      session_id: "sess-1",
+      error: "rate_limit",
+      error_details: "HTTP 429; try again in 2m",
+    });
+
+    const enq = await runResume(c, ["enqueue", "--state", c.state, "--t3-home", t3Home, "--json"], {
+      stdin: hookPayload,
+      env: { T3CODE_THREAD_ID: "thread-1" },
+    });
+    expect(enq.status).toBe(0);
+    const enqJson = JSON.parse(enq.out);
+    expect(enqJson.action).toBe("enqueued");
+    expect(enqJson.entry.threadId).toBe("thread-1");
+    expect(enqJson.entry.category).toBe("rate_limit");
+    expect(enqJson.entry.resetKind).toBe("duration");
+
+    // Before reset passes (NOW + 60s < NOW + 125s): deferred, nothing sent.
+    c.clock += 60;
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(d1.status).toBe(0);
+    const d1Json = JSON.parse(d1.out);
+    expect(d1Json.sent).toEqual([]);
+    expect(d1Json.deferred).toHaveLength(1);
+    expect(d1Json.deferred[0].reason).toBe("waiting_for_reset");
+
+    // After reset passes (NOW + 130s): sends resume with audit marker.
+    c.clock += 70;
+    const d2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(d2.status).toBe(0);
+    const d2Json = JSON.parse(d2.out);
+    expect(d2Json.sent).toEqual([{ threadId: "thread-1", provider: "claude", category: "rate_limit" }]);
+    expect(d2Json.remaining).toBe(0);
+
+    const calls = readFileSync(t3Log, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    const sendCall = calls.find((a) => a[0] === "thread" && a[1] === "send");
+    expect(sendCall).toBeDefined();
+    expect(sendCall?.[sendCall.length - 2]).toBe("thread-1");
+    expect(sendCall?.[sendCall.length - 1]).toContain("[agent-pace:auto-resume reason=rate_limit");
+    expect(sendCall?.[sendCall.length - 1]).toContain("Continue where you left off.");
+  });
+
+  test("desktop-app / non-T3 session is logged as unresumable without failing the hook", async () => {
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+    const hookPayload = JSON.stringify({
+      hook_event_name: "StopFailure",
+      session_id: "desktop-sess-99",
+      error: "rate_limit",
+      error_details: "resets 5pm (UTC)",
+    });
+
+    const enq = await runResume(c, ["enqueue", "--state", c.state, "--t3-home", t3Home, "--json"], {
+      stdin: hookPayload,
+      env: { T3CODE_THREAD_ID: undefined },
+    });
+    expect(enq.status).toBe(0);
+    const parsed = JSON.parse(enq.out);
+    expect(parsed.action).toBe("unresumable");
+    expect(parsed.reason).toBe("no_t3_thread_desktop_or_cli_gap");
+
+    const history = readFileSync(join(c.state, "resume-history.jsonl"), "utf8");
+    expect(history).toContain("no_t3_thread_desktop_or_cli_gap");
+  });
+
+  test("paces a burst of 21 threads across drains instead of resuming all at once", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    for (let i = 1; i <= 21; i++) {
+      await runResume(c, [
+        "enqueue",
+        "--no-stdin",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--thread",
+        `thread-${i}`,
+        "--provider",
+        "antigravity",
+        "--error",
+        "server_error",
+      ]);
+    }
+
+    // Advance past initial 30s network backoff.
+    c.clock += 40;
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--max-per-drain",
+      "2",
+      "--stagger",
+      "30",
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(d1.status).toBe(0);
+    const r1 = JSON.parse(d1.out);
+    expect(r1.sent).toHaveLength(2);
+    expect(r1.sent[0].threadId).toBe("thread-1");
+    expect(r1.sent[1].threadId).toBe("thread-2");
+    expect(r1.remaining).toBe(19);
+    // Stagger sleep happened between thread-1 and thread-2.
+    expect(d1.sleeps).toEqual([30]);
+
+    // Immediate next drain inside stagger window defers.
+    c.clock += 5;
+    const d2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--max-per-drain",
+      "2",
+      "--stagger",
+      "30",
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(d2.out).sent).toHaveLength(0);
+    expect(JSON.parse(d2.out).remaining).toBe(19);
+
+    // After stagger passes, next 2 threads resume.
+    c.clock += 30;
+    const d3 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--max-per-drain",
+      "2",
+      "--stagger",
+      "30",
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const r3 = JSON.parse(d3.out);
+    expect(r3.sent).toHaveLength(2);
+    expect(r3.sent[0].threadId).toBe("thread-3");
+    expect(r3.sent[1].threadId).toBe("thread-4");
+    expect(r3.remaining).toBe(17);
+  });
+
+  test("skips a thread if the user posted in it since the error", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    const db = createT3Db(t3Home);
+
+    db.query(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES (?1, 'p1', 'T', 'claudeAgent', 'full-access', 'default', ?2, ?2, '{}')`,
+    ).run("thread-human", isoUtc(NOW - 300));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_runs
+       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+       VALUES ('run-1', 'thread-human', 1, 'claudeAgent', 'failed', ?1, ?2, '{}')`,
+    ).run(isoUtc(NOW - 60), isoUtc(NOW));
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thread-human",
+      "--provider",
+      "claude",
+      "--error",
+      "server_error",
+      "--run-id",
+      "run-1",
+    ]);
+
+    // Human posts a follow-up message 10s after the failure.
+    db.query(
+      `INSERT INTO orchestration_v2_projection_messages
+       (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+       VALUES ('m2', 'thread-human', NULL, 'user', 0, ?1, ?1, ?2)`,
+    ).run(isoUtc(NOW + 10), JSON.stringify({ createdBy: "user", text: "Actually do X instead" }));
+    db.close();
+
+    c.clock += 60;
+    const drain = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const res = JSON.parse(drain.out);
+    expect(res.sent).toEqual([]);
+    expect(res.skipped).toEqual([{ threadId: "thread-human", reason: "user_posted_since_error" }]);
+    expect(res.remaining).toBe(0);
+    expect(existsSync(t3Log)).toBe(false);
+  });
+
+  test("waits while Claude window is at 100% limit even without a parsed reset, then resumes after reset", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    // Claude 5h window is at 100% until NOW + 300.
+    c.claude.five_hour = { utilization: 100, resets_at: iso(NOW + 300) };
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thread-limit",
+      "--provider",
+      "claude",
+      "--error",
+      "rate_limit",
+      "--details",
+      "Claude API rate limit reached. Try again later.",
+    ]);
+
+    c.clock += 120;
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const r1 = JSON.parse(d1.out);
+    expect(r1.sent).toEqual([]);
+    expect(r1.deferred[0].reason).toBe("provider_at_limit");
+
+    // Window resets and drops back to 5%.
+    c.clock += 250;
+    c.claude.five_hour = { utilization: 5, resets_at: iso(c.clock + 18000) };
+    const d2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const r2 = JSON.parse(d2.out);
+    expect(r2.sent).toEqual([{ threadId: "thread-limit", provider: "claude", category: "rate_limit" }]);
+  });
+
+  test("client-version error runs `claude update` before sending resume", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    const updateLog = join(c.dir, "claude-update.log");
+    const fakeClaude = join(join(c.dir, "bin"), "claude");
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(updateLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "--version") { console.log("2.1.336 (Claude Code)"); process.exit(0); }
+if (args[0] === "update") { console.log("Updated"); process.exit(0); }
+process.exit(0);
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thread-ver",
+      "--provider",
+      "claude",
+      "--error",
+      "invalid_request",
+      "--details",
+      "version_too_old: run `claude update` to upgrade",
+    ]);
+
+    const drain = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const res = JSON.parse(drain.out);
+    expect(res.updated).toBe(true);
+    expect(res.sent).toEqual([{ threadId: "thread-ver", provider: "claude", category: "client_version" }]);
+    expect(readFileSync(updateLog, "utf8")).toContain('["update"]');
+  });
+
+  test("OAuth expiry notifies via 0600 pending-auth file without posting URL, and resumes after auth recovers", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    const notifyLog = join(c.dir, "auth-notify.log");
+    const notifyScript = join(join(c.dir, "bin"), "auth-notify");
+    writeFileSync(
+      notifyScript,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+const file = process.argv[2];
+appendFileSync(${JSON.stringify(notifyLog)}, file + "\\n" + readFileSync(file, "utf8"));
+`,
+    );
+    chmodSync(notifyScript, 0o755);
+
+    // Claude usage endpoint rejects expired OAuth token with 401.
+    c.claudeResponse = () => new Response("", { status: 401, statusText: "Unauthorized" });
+
+    const secretUrl = "https://auth.example.com/oauth/login?state=secret123";
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thread-auth",
+      "--provider",
+      "claude",
+      "--error",
+      "authentication_failed",
+      "--details",
+      `OAuth token has expired. Sign in at ${secretUrl}`,
+    ]);
+
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--auth-notify",
+      notifyScript,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const r1 = JSON.parse(d1.out);
+    expect(r1.sent).toEqual([]);
+    expect(r1.auth_notified).toEqual(["claude"]);
+    // Sign-in URL must never appear in stdout/stderr or any t3 send call.
+    expect(d1.out).not.toContain(secretUrl);
+    expect(d1.err).not.toContain(secretUrl);
+    const t3CallsBeforeAuth = existsSync(t3Log) ? readFileSync(t3Log, "utf8") : "";
+    expect(t3CallsBeforeAuth).not.toContain('"send"');
+    expect(t3CallsBeforeAuth).not.toContain(secretUrl);
+
+    // Pending-auth file is 0600 and holds the URL for the secret-prompt helper.
+    const authFile = join(c.state, "pending-auth", "claude.json");
+    expect(statSync(authFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(notifyLog, "utf8")).toContain(secretUrl);
+
+    // Status output also never leaks the sign-in URL.
+    const st = await runResume(c, ["status", "--state", c.state, "--json"]);
+    expect(st.out).not.toContain(secretUrl);
+    expect(JSON.parse(st.out).pending_auth[0].hasSignInUrl).toBe(true);
+
+    // Second drain while still 401 does NOT double-notify.
+    c.clock += 60;
+    const d2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--auth-notify",
+      notifyScript,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(d2.out).auth_notified).toEqual([]);
+
+    // User finishes sign-in -> Claude endpoint succeeds on fresh read -> thread resumes automatically!
+    c.clock += 70;
+    c.claudeResponse = null;
+    const d3 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--auth-notify",
+      notifyScript,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const r3 = JSON.parse(d3.out);
+    expect(r3.sent).toEqual([{ threadId: "thread-auth", provider: "claude", category: "oauth_expired" }]);
+    expect(existsSync(authFile)).toBe(false);
+  });
+
+  test("scans T3 read-only SQLite for failed Antigravity and Codex runs and skips cyberPolicy", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    const db = createT3Db(t3Home);
+
+    // 1. Historical failed run before first scan watermark -> ignored.
+    db.query(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES ('t-old', 'p1', 'Old', 'antigravity', 'full-access', 'default', ?1, ?1, '{}')`,
+    ).run(isoUtc(NOW - 7200));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_runs
+       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+       VALUES ('run-old', 't-old', 1, 'antigravity', 'failed', ?1, ?2, '{}')`,
+    ).run(isoUtc(NOW - 7200), isoUtc(NOW - 3600));
+
+    // First drain initializes watermark to NOW without waking t-old.
+    const init = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--json",
+    ]);
+    expect(JSON.parse(init.out).scanned).toBe(0);
+
+    // 2. New Antigravity failure + new Codex transport error + new Codex cyberPolicy (non-retryable).
+    c.clock += 10;
+    const failTime = isoUtc(c.clock);
+    for (const [tid, prov, rid, failure] of [
+      [
+        "t-ag",
+        "antigravity",
+        "run-ag-1",
+        {
+          class: "provider_error",
+          message: "Antigravity stopped this turn because of an error.",
+          code: null,
+        },
+      ],
+      [
+        "t-codex-net",
+        "codex",
+        "run-cx-1",
+        {
+          class: "transport_error",
+          message: "Connection failed: error sending request",
+          code: "responseStreamDisconnected",
+        },
+      ],
+      [
+        "t-codex-cyber",
+        "codex",
+        "run-cx-2",
+        {
+          class: "provider_error",
+          message: "This content was flagged for possible cybersecurity risk.",
+          code: "cyberPolicy",
+        },
+      ],
+    ] as const) {
+      db.query(
+        `INSERT INTO orchestration_v2_projection_threads
+         (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+         VALUES (?1, 'p1', ?1, ?2, 'full-access', 'default', ?3, ?3, '{}')`,
+      ).run(tid, prov, failTime);
+      db.query(
+        `INSERT INTO orchestration_v2_projection_runs
+         (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+         VALUES (?1, ?2, 1, ?3, 'failed', ?4, ?4, '{}')`,
+      ).run(rid, tid, prov, failTime);
+      db.query(
+        `INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+         VALUES (?1, ?2, ?3, 1, 'error', 'failed', ?4, ?5)`,
+      ).run(`ti-${rid}`, tid, rid, failTime, JSON.stringify({ type: "error", failure }));
+    }
+    db.close();
+
+    // Advance past 30s network backoff and drain.
+    c.clock += 40;
+    const d = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    const res = JSON.parse(d.out);
+    expect(res.scanned).toBe(2);
+    expect(res.sent.map((s: { threadId: string }) => s.threadId).sort()).toEqual(["t-ag", "t-codex-net"]);
+    expect(res.remaining).toBe(0);
+  });
+
+  test("network send failures retry with exponential backoff and cap at maxAttempts", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log, { failSend: true });
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thread-flaky",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+      "--max-attempts",
+      "2",
+    ]);
+
+    // Attempt 1 fails -> backoff 30s
+    c.clock += 35;
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(d1.out).deferred[0].reason).toBe("send_failed_backoff");
+    expect(JSON.parse(d1.out).remaining).toBe(1);
+
+    // Attempt 2 fails -> exhausted and removed from queue
+    c.clock += 35;
+    const d2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(d2.out).exhausted).toHaveLength(1);
+    expect(JSON.parse(d2.out).remaining).toBe(0);
+  });
+
+  test("resolves T3 thread ID from statev2.sqlite by session_id when T3CODE_THREAD_ID is unset", async () => {
+    const t3Home = join(c.dir, "t3home");
+    const db = createT3Db(t3Home);
+    db.query(
+      `INSERT INTO orchestration_v2_projection_run_attempts
+       (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+       VALUES ('a1', 'thread-from-db', 'r1', 1, 'n1', 'claudeAgent', 'pt1', 'failed', ?1)`,
+    ).run(JSON.stringify({ nativeThreadId: "native-sess-42" }));
+    db.close();
+
+    const enq = await runResume(c, ["enqueue", "--state", c.state, "--t3-home", t3Home, "--json"], {
+      stdin: JSON.stringify({
+        hook_event_name: "StopFailure",
+        session_id: "native-sess-42",
+        error: "rate_limit",
+        error_details: "resets 5pm (UTC)",
+      }),
+      env: { T3CODE_THREAD_ID: undefined },
+    });
+    expect(enq.status).toBe(0);
+    const parsed = JSON.parse(enq.out);
+    expect(parsed.action).toBe("enqueued");
+    expect(parsed.entry.threadId).toBe("thread-from-db");
+  });
+
+  test("preserves existing help and rejects resume under claude-pace", async () => {
+    const [out] = await c.runPace("--help");
+    expect(out).not.toContain("resume");
+    const [, err] = await c.runAs("claude-pace", "resume");
+    expect(err).toContain("unrecognized arguments: resume");
+    expect(c.status).toBe(2);
+  });
+});
