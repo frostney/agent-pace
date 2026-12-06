@@ -1,4 +1,4 @@
-import { writeSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isatty } from "node:tty";
@@ -20,6 +20,7 @@ export interface Host {
   fetch(url: string, init: RequestInit): Promise<Response>;
   stdout(text: string): void;
   stderr(text: string): void;
+  readStdin?(): string;
   sleep(seconds: number): Promise<void>;
 }
 
@@ -57,6 +58,7 @@ export function systemHost(): Host {
     // watch loop reports ("Broken pipe"), not output dropped while alerts go on.
     stdout: (text) => writeAll(1, text),
     stderr: (text) => writeAll(2, text),
+    readStdin: () => (isatty(0) ? "" : readFileSync(0, "utf8")),
     sleep: (seconds) => {
       if (!(seconds >= 0)) {
         throw new RangeError("sleep length must be non-negative"); // Python's time.sleep
@@ -94,6 +96,17 @@ export function defaultStateDirectory(env: Host["env"]): string {
   return join(base, "agent-pace");
 }
 
+/** Defined entries of `host.env`, for Bun.spawnSync. */
+export function hostEnv(host: Host): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(host.env)) {
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 /**
  * How to start `name` with `args` as Python's subprocess did: found on the host's PATH, run
  * under the name it was given, with the host's environment. Null if it is not on PATH.
@@ -108,11 +121,5 @@ export function commandLine(
   if (path === null) {
     return null;
   }
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(host.env)) {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-  return { cmd: [path, ...args], options: { argv0: name, env } };
+  return { cmd: [path, ...args], options: { argv0: name, env: hostEnv(host) } };
 }

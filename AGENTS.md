@@ -29,22 +29,29 @@
   `<source>-pool-hub` files and
   `agent-pace hub serve` with its help, errors and answer; on a machine without a hub nothing
   changes, and `hub` is dispatched before the source parser so the sources' help and usage
-  errors stay as they were) and `tokens-<source>.json`, which the Python version
-  did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
+  errors stay as they were), `agent-pace resume` (`enqueue`, `drain`, `status`, `clear`) with its
+  help, errors, text, `--json`, and state files (`resume-queue.json`, `resume-state.json`,
+  `resume-history.jsonl`, `pending-auth/<provider>.json`; dispatched before the source parser
+  like `hub` so the sources' help and usage errors stay as they were), and `tokens-<source>.json`,
+  which the Python version did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
   never use `toFixed`, `String(number)` or `JSON.stringify` for output. A change to any of these
   is a breaking change and needs its own release note.
 - Never run agent-pace against the real backends or the real state while developing: no
   `agent-pace claude` without `--state` pointing at a scratch directory and a dummy
   `CLAUDE_CODE_OAUTH_TOKEN`, and no real `codex` on `PATH`. A run without `--state` appends to
   the user's history and calls the live usage endpoint with their login. Likewise no
-  `agent-pace hub serve` with the real key files or a real CLIProxyAPI, and no client run with a
-  real `settings.json` or `config.toml` that points at a hub.
-- agent-pace only reads. It never redeems or claims a reset or buys credits, its Claude calls
-  stay `GET`s of the usage endpoint and the prepaid balance, and the Codex exchange stays
-  `initialize`, `initialized`, `account/rateLimits/read`. `hub serve` makes only `GET`s
-  upstream (through CLIProxyAPI's `api-call`), keeps the management key on the hub (CLIProxyAPI
-  on 127.0.0.1 only, and it listens on 127.0.0.1 only), and never answers with a token, an email
-  address or an upstream body.
+  `agent-pace hub serve` with the real key files or a real CLIProxyAPI, no client run with a
+  real `settings.json` or `config.toml` that points at a hub, and no `agent-pace resume` against
+  the real `~/.t3`, real `t3` CLI, real `claude update`, or real `--auth-notify` command.
+- The pacing commands (`claude`, `codex`, `plan`, and `hub serve`) only read. They never redeem
+  or claim a reset or buy credits; Claude calls stay `GET`s of the usage endpoint and the prepaid
+  balance, and the Codex exchange stays `initialize`, `initialized`, `account/rateLimits/read`.
+  `hub serve` makes only `GET`s upstream (through CLIProxyAPI's `api-call`), keeps the management
+  key on the hub (CLIProxyAPI on 127.0.0.1 only, and it listens on 127.0.0.1 only), and never
+  answers with a token, an email address or an upstream body. `agent-pace resume drain` is the
+  only opt-in subcommand with side effects, strictly bounded to: sending resume prompts via local
+  `t3 thread send`, running `claude update` on client-version errors, and invoking a user-supplied
+  `--auth-notify` command with the path to a `0600` pending-auth file.
 
 ## Runtime / Commands
 
@@ -73,6 +80,11 @@ bun bin/agent-pace.ts --help
 - `src/hub.ts` finds a hub client (Claude Code's `settings.json`, Codex's `config.toml`), reads
   the hub and pools its accounts' windows; `src/hub-serve.ts` is `agent-pace hub serve`, the
   service on the hub. The pool's text and `--json` are in `src/report.ts`.
+- `src/resume.ts`, `src/resume-parse.ts` and `src/resume-t3.ts` implement `agent-pace resume`
+  (`enqueue`, `drain`, `status`, `clear`): dispatched before the source parser like `hub`, it
+  queues failed agent turns (from Claude Code's `StopFailure` hook or read-only scans of T3
+  Code's `userdata/statev2.sqlite`) and sends paced `t3 thread send` resumes once parsed resets
+  and provider limits clear.
 - `src/host.ts` is everything taken from the machine (clock, env, fetch, output). Tests pass
   their own host instead of patching globals.
 
@@ -89,5 +101,8 @@ bun bin/agent-pace.ts --help
 - `tests/command.test.ts` covers what the Python suite did not (exit statuses, the usage
   endpoint's error answers, help, `--watch`, `--notify`, a pacing constant); its expectations
   are the Python version's output for the same inputs.
+- `tests/resume.test.ts` covers `agent-pace resume`: reset-time parsing, failure classification,
+  `StopFailure` enqueueing (including non-T3 sessions), paced draining, user-post skipping,
+  backoff, `claude update`, OAuth expiry handoff, and read-only T3 SQLite scanning.
 - The Python version is retired, so a change to `src/assess.ts` is pinned by a test that
   fails without it, as `FAR_BELOW` is in `tests/command.test.ts`.

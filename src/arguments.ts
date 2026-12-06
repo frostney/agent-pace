@@ -1,4 +1,4 @@
-import type { PlanMode } from "./assess.ts";
+import type { PaceOptions, PlanMode } from "./assess.ts";
 import { formatHelp, formatUsage, type HelpAction, type HelpLayout } from "./help-format.ts";
 import { parseFloatText, parseIntText, stringRepr } from "./python-format.ts";
 import { SOURCES, type Source } from "./usage.ts";
@@ -157,6 +157,18 @@ export type Parsed =
   | { readonly kind: "help"; readonly text: string }
   | { readonly kind: "error"; readonly text: string };
 
+export function defaultPaceOptions(state: string): PaceOptions {
+  return {
+    target: 100,
+    band: 3,
+    plan: "fill",
+    reserve: 10,
+    redeemMargin: 2,
+    laneHours: 1,
+    state,
+  };
+}
+
 export class ArgumentParser {
   constructor(
     private readonly prog: string,
@@ -191,18 +203,19 @@ export class ArgumentParser {
   }
 
   parse(argv: readonly string[], defaultState: string): Parsed {
+    const defaults = defaultPaceOptions(defaultState);
     const values: { -readonly [K in Dest]: Options[K] } = {
       watch: false,
       alertsOnly: false,
       json: false,
-      target: 100,
-      band: 3,
+      target: defaults.target,
+      band: defaults.band,
       interval: 300,
-      plan: "fill",
-      reserve: 10,
-      redeemMargin: 2,
-      laneHours: 1,
-      state: defaultState,
+      plan: defaults.plan,
+      reserve: defaults.reserve,
+      redeemMargin: defaults.redeemMargin,
+      laneHours: defaults.laneHours,
+      state: defaults.state,
       notify: null,
     };
     let source: Source | "plan" | null = this.implied;
