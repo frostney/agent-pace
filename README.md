@@ -553,6 +553,14 @@ Wire Claude Code's `StopFailure` hook in `~/.claude/settings.json`:
 
 Schedule `agent-pace resume drain` every minute via a systemd user timer (Linux), a launchd
 agent (macOS), cron, or `agent-pace resume drain --watch`.
+- **Deferring to T3 Code's built-in usage-limit recovery:** when T3 Code's own
+  `autoResumeLimitedThreads` worker has armed `limitRecovery` on a failed run (or is within a
+  30-second arming grace window for a `usage_limit` run with a parsed `resetAt`), `agent-pace
+  resume drain` skips that run instead of duplicating or racing T3's recovery. Threads explicitly
+  marked settled (`settledOverride: "settled"`) are also skipped. `agent-pace resume` focuses on
+  what T3's usage-limit worker does not cover: transient provider/transport errors across Claude,
+  Codex, and Antigravity, client-version updates (`claude update`), OAuth/account verification
+  handoffs, and unarmed usage-limit fallbacks.
 - **First-run baseline:** when `drain` runs for the first time with no `resume-state.json` and
   no `--scan-since`, it records the current time as the T3 SQLite scan watermark so older
   historical failures are not woken up. Pass `--scan-since 1h` (or an ISO timestamp/date) to
