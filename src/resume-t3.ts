@@ -120,6 +120,18 @@ function parseThreadPayload(raw: string | null | undefined): ThreadPayloadInfo {
   }
 }
 
+function isLimitRecoveryArmed(
+  info: ThreadPayloadInfo,
+  runId: string | null,
+  latestRunId: string | null,
+  latestStatus: string,
+): boolean {
+  if (!info.limitRecoveryAutoResume || info.limitRecoveryRunId === null || latestStatus !== "failed") {
+    return false;
+  }
+  return runId === null ? latestRunId === info.limitRecoveryRunId : runId === info.limitRecoveryRunId;
+}
+
 function threadsTableHasPayloadJson(db: Database): boolean {
   try {
     const cols = db.query("PRAGMA table_info(orchestration_v2_projection_threads)").all() as {
@@ -278,8 +290,7 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
         continue;
       }
       const threadInfo = parseThreadPayload(row.thread_payload_json);
-      const limitRecoveryArmed =
-        threadInfo.limitRecoveryAutoResume && threadInfo.limitRecoveryRunId === row.run_id;
+      const limitRecoveryArmed = isLimitRecoveryArmed(threadInfo, row.run_id, row.run_id, "failed");
       const settled = threadInfo.settledOverride === "settled";
       let failureClass: string | null = null;
       let code: string | null = null;
@@ -408,14 +419,7 @@ export function inspectViaSqlite(
       )
       .get(threadId) as { run_id: string; status: string; requested_at: string } | null;
     if (latestRun !== null) {
-      if (
-        threadInfo.limitRecoveryAutoResume &&
-        threadInfo.limitRecoveryRunId !== null &&
-        latestRun.status === "failed" &&
-        (runId === null
-          ? latestRun.run_id === threadInfo.limitRecoveryRunId
-          : runId === threadInfo.limitRecoveryRunId)
-      ) {
+      if (isLimitRecoveryArmed(threadInfo, runId, latestRun.run_id, latestRun.status)) {
         return { action: "skip", reason: "t3_limit_recovery_armed" };
       }
       const reqAt = parseIsoOrNull(latestRun.requested_at);
@@ -483,7 +487,8 @@ function inspectViaCli(
     if (thread.archived === true) {
       return { action: "skip", reason: "thread_archived_or_deleted" };
     }
-    if (thread.settledOverride === "settled") {
+    // `t3 thread show --json` exposes `settled: boolean` (not `settledOverride` or `limitRecovery`).
+    if (thread.settled === true) {
       return { action: "skip", reason: "thread_settled" };
     }
     const status = typeof thread.status === "string" ? thread.status : "";
@@ -491,16 +496,6 @@ function inspectViaCli(
       return { action: "skip", reason: "thread_running" };
     }
     const latestRunId = typeof thread.latestRunId === "string" ? thread.latestRunId : null;
-    const rec = isRecord(thread.limitRecovery) ? thread.limitRecovery : null;
-    if (
-      rec !== null &&
-      rec.autoResume === true &&
-      typeof rec.runId === "string" &&
-      status === "failed" &&
-      (runId === null ? latestRunId === rec.runId : runId === rec.runId)
-    ) {
-      return { action: "skip", reason: "t3_limit_recovery_armed" };
-    }
     if (runId !== null && latestRunId !== null && latestRunId !== runId && status !== "failed") {
       return { action: "skip", reason: "thread_already_resumed" };
     }

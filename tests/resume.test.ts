@@ -1842,6 +1842,10 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     const out = JSON.parse(d.out);
     expect(out.scanned).toBe(1);
     expect(out.sent.map((x: { threadId: string }) => x.threadId)).toEqual(["thr-err"]);
+    expect(out.skipped).toEqual([
+      { threadId: "thr-armed", reason: "t3_limit_recovery_armed" },
+      { threadId: "thr-settled", reason: "thread_settled" },
+    ]);
     expect(out.remaining).toBe(0);
 
     // History records both armed and settled scan skips with consistent skipped-row shape.
@@ -1981,6 +1985,149 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     expect(out2.sent).toEqual([]);
     expect(out2.skipped).toEqual([{ threadId: "thr-late-arm", reason: "t3_limit_recovery_armed" }]);
     expect(out2.remaining).toBe(0);
+    const lateHist = readFileSync(join(c.state, "resume-history.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(
+      lateHist.some(
+        (h) =>
+          h.threadId === "thr-late-arm" && h.action === "skipped" && h.reason === "t3_limit_recovery_armed",
+      ),
+    ).toBe(true);
+
+    // Negative arm conditions: autoResume:false and stale runId must NOT suppress resumes.
+    const negHome = join(c.dir, "t3-neg-arm");
+    const negDb = createT3Db(negHome);
+    const negFailIso = new Date((c.clock - 60) * 1000).toISOString();
+    const negResetIso = new Date((c.clock - 10) * 1000).toISOString();
+    negDb.run(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES ('thr-auto-false', 'p1', 'AF', 'claudeAgent', 'full-access', 'default', ?1, ?1, ?2)`,
+      [
+        negFailIso,
+        JSON.stringify({ limitRecovery: { runId: "run-af", resetAt: negResetIso, autoResume: false } }),
+      ],
+    );
+    negDb.run(
+      "INSERT INTO orchestration_v2_projection_runs VALUES ('run-af', 'thr-auto-false', 1, 'claudeAgent', NULL, 'failed', ?, ?, '{}')",
+      [negFailIso, negFailIso],
+    );
+    negDb.run(
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-af', 'thr-auto-false', 'run-af', NULL, NULL, NULL, NULL, 1, 'error', 'completed', ?, ?)",
+      [
+        negFailIso,
+        JSON.stringify({
+          failure: {
+            class: "usage_limit",
+            code: "api_error_429",
+            message: "Rate limit reached.",
+            resetAt: negResetIso,
+          },
+        }),
+      ],
+    );
+    negDb.run(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES ('thr-stale-run', 'p1', 'SR', 'claudeAgent', 'full-access', 'default', ?1, ?1, ?2)`,
+      [
+        negFailIso,
+        JSON.stringify({ limitRecovery: { runId: "run-old-1", resetAt: negResetIso, autoResume: true } }),
+      ],
+    );
+    negDb.run(
+      "INSERT INTO orchestration_v2_projection_runs VALUES ('run-new-2', 'thr-stale-run', 2, 'claudeAgent', NULL, 'failed', ?, ?, '{}')",
+      [negFailIso, negFailIso],
+    );
+    negDb.run(
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-sr', 'thr-stale-run', 'run-new-2', NULL, NULL, NULL, NULL, 1, 'error', 'completed', ?, ?)",
+      [
+        negFailIso,
+        JSON.stringify({
+          failure: {
+            class: "usage_limit",
+            code: "api_error_429",
+            message: "Rate limit reached.",
+            resetAt: negResetIso,
+          },
+        }),
+      ],
+    );
+    negDb.close();
+    const negState = join(c.dir, "state-neg");
+    const dNeg = await runResume(c, [
+      "drain",
+      "--state",
+      negState,
+      "--t3-home",
+      negHome,
+      "--t3-cli",
+      t3Cli,
+      "--scan-since",
+      "5m",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+      "--max-per-drain",
+      "5",
+      "--json",
+    ]);
+    expect(dNeg.status).toBe(0);
+    expect(
+      JSON.parse(dNeg.out)
+        .sent.map((x: { threadId: string }) => x.threadId)
+        .sort(),
+    ).toEqual(["thr-auto-false", "thr-stale-run"]);
+
+    // CLI fallback (`t3 thread show --json`) honors `thread.settled: true` when SQLite is absent.
+    const cliOnlyHome = join(c.dir, "t3-cli-only");
+    const cliSettledLog = join(c.dir, "t3-cli-settled.log");
+    const cliSettledT3 = makeStubT3(c.dir, cliSettledLog, {
+      showJson: {
+        "thr-cli-settled": {
+          thread: { id: "thr-cli-settled", status: "failed", archived: false, settled: true },
+          messages: [],
+        },
+      },
+    });
+    const cliState = join(c.dir, "state-cli-settled");
+    const enqCli = await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      cliState,
+      "--t3-home",
+      cliOnlyHome,
+      "--thread",
+      "thr-cli-settled",
+      "--provider",
+      "claude",
+      "--error",
+      "rate_limit",
+      "--reset-at",
+      String(c.clock - 10),
+      "--json",
+    ]);
+    expect(enqCli.status).toBe(0);
+    const dCli = await runResume(c, [
+      "drain",
+      "--state",
+      cliState,
+      "--t3-home",
+      cliOnlyHome,
+      "--t3-cli",
+      cliSettledT3,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    expect(dCli.status).toBe(0);
+    expect(JSON.parse(dCli.out).sent).toEqual([]);
+    expect(JSON.parse(dCli.out).skipped).toEqual([{ threadId: "thr-cli-settled", reason: "thread_settled" }]);
 
     // Minimal schema without payload_json column on orchestration_v2_projection_threads still scans cleanly.
     const minHome = join(c.dir, "t3-min-schema");
@@ -2087,7 +2234,7 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
       classifyFailure({
         failureClass: "unknown",
         code: null,
-        details: "Antigravity sent nothing for 15 minutes, so the turn stopped.",
+        details: "Antigravity sent nothing for 1 minute, so the turn stopped.",
       }),
     ).toBe("network");
     expect(
@@ -2109,13 +2256,6 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
         failureClass: "unknown",
         code: "oom_kill",
         details: "Killed: out of memory.",
-      }),
-    ).toBe("network");
-    expect(
-      classifyFailure({
-        failureClass: "unknown",
-        code: "claude_request_unanswered",
-        details: "Request went unanswered.",
       }),
     ).toBe("network");
     expect(

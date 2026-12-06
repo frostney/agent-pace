@@ -61,7 +61,7 @@ const RATE_LIMIT_RE =
   /\b(?:rate_limit|rate_limit_error|usage_limit|billing_error|overloaded|overloaded_error|api_error_429|xunavailable|too\s+many\s+requests|hit\s+your\s+limit|usage\s+limit|spend\s+limit|quota\s+(?:limit|exceeded)|no\s+capacity\s+available|capacity\s+exhausted|http\s+429|http\s+529|\b429\b|\b529\b)\b/i;
 
 const NETWORK_RE =
-  /\b(?:server_error|transport_error|timeout_error|econnrefused|econnreset|etimedout|enotfound|eai_again|epipe|connection\s+(?:refused|reset|failed|closed|lost)|network\s+error|fetch\s+failed|socket\s+hang\s+up|responseStreamDisconnected|process_exited_nonzero|claude_request_unanswered|oom_kill|out\s+of\s+memory|event\s+stream\s+closed|stream\s+closed\s+unexpectedly|timed\s+out\s+while\s+starting|sent\s+nothing\s+for\s+\d+\s+minutes|exited\s+with\s+code\s+\d+|stopped\s+this\s+turn\s+because\s+of\s+an\s+error|api_error|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|http\s+50[0234]|\b50[0234]\b)\b/i;
+  /\b(?:server_error|transport_error|timeout_error|econnrefused|econnreset|etimedout|enotfound|eai_again|epipe|connection\s+(?:refused|reset|failed|closed|lost)|network\s+error|fetch\s+failed|socket\s+hang\s+up|responseStreamDisconnected|process_exited_nonzero|oom_kill|out\s+of\s+memory|event\s+stream\s+closed|stream\s+closed\s+unexpectedly|timed\s+out\s+while\s+starting|sent\s+nothing\s+for\s+\d+\s+minutes?|exited\s+with\s+code\s+\d+|stopped\s+this\s+turn\s+because\s+of\s+an\s+error|api_error|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|http\s+50[0234]|\b50[0234]\b)\b/i;
 
 /**
  * Maps structured hook error fields (`error`, `code`, `failureClass`, `details`) to a resume
