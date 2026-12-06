@@ -26,13 +26,14 @@
   target and note, and that it leads neither the alerts nor `plan` and binds the lanes only when
   every window is), the
   `<source>-pool-<window>.csv` and `<source>-pool-members` (with its blocked accounts) and
-  `<source>-pool-hub` files, `agent-pace hub serve` with its help, errors and answer, and
-  `agent-pace resume` (`enqueue`, `drain`, `status`, `clear`) with its help, errors, text, `--json`,
-  and state files (`resume-queue.json`, `resume-state.json`, `resume-history.jsonl`,
-  `pending-auth/<provider>.json`); on a machine without a hub nothing changes, and `hub` and
-  `resume` are dispatched before the source parser so the sources' help and usage errors stay as
-  they were, and `tokens-<source>.json`, which the Python version
-  did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
+  `<source>-pool-hub` files and
+  `agent-pace hub serve` with its help, errors and answer; on a machine without a hub nothing
+  changes, and `hub` is dispatched before the source parser so the sources' help and usage
+  errors stay as they were), `agent-pace resume` (`enqueue`, `drain`, `status`, `clear`) with its
+  help, errors, text, `--json`, and state files (`resume-queue.json`, `resume-state.json`,
+  `resume-history.jsonl`, `pending-auth/<provider>.json`; dispatched before the source parser
+  like `hub` so the sources' help and usage errors stay as they were), and `tokens-<source>.json`,
+  which the Python version did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
   never use `toFixed`, `String(number)` or `JSON.stringify` for output. A change to any of these
   is a breaking change and needs its own release note.
 - Never run agent-pace against the real backends or the real state while developing: no

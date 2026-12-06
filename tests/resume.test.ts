@@ -391,9 +391,10 @@ describe("ResumeQueueAndDrain", () => {
       .map((l) => JSON.parse(l) as string[]);
     const sendCall = calls.find((a) => a[0] === "thread" && a[1] === "send");
     expect(sendCall).toBeDefined();
-    expect(sendCall?.[sendCall.length - 2]).toBe("thread-1");
-    expect(sendCall?.[sendCall.length - 1]).toContain("[agent-pace:auto-resume reason=rate_limit");
-    expect(sendCall?.[sendCall.length - 1]).toContain("Continue where you left off.");
+    expect(sendCall?.slice(0, 5)).toEqual(["thread", "send", "--base-dir", t3Home, "--"]);
+    expect(sendCall?.[5]).toBe("thread-1");
+    expect(sendCall?.[6]).toContain("[agent-pace:auto-resume reason=rate_limit");
+    expect(sendCall?.[6]).toContain("Continue where you left off.");
   });
 
   test("desktop-app / non-T3 session is logged as unresumable without failing the hook", async () => {
@@ -1118,6 +1119,414 @@ appendFileSync(${JSON.stringify(notifyLog)}, file + "\\n" + readFileSync(file, "
     ]);
     expect(JSON.parse(claimedRes.out).sent).toEqual([]);
     expect(JSON.parse(claimedRes.out).deferred[0].reason).toBe("already_claimed");
+  });
+
+  test("preserves mid-send enqueue (CR-1) and reclaims stale claims (CR-3)", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+    // Enqueue during a send (CR-1) is preserved instead of deleted when send finishes.
+    const t3MidLog = join(c.dir, "t3-mid.log");
+    const t3Mid = join(c.dir, "t3-mid");
+    const qFilePath = join(c.state, "resume-queue.json");
+    writeFileSync(
+      t3Mid,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(t3MidLog)}, JSON.stringify(args) + "\\n");
+if (args[1] === "show") {
+  process.stdout.write(JSON.stringify({ thread: { threadId: args[args.length - 1], status: "failed", archived: false }, messages: [] }) + "\\n");
+  process.exit(0);
+}
+if (args[1] === "send") {
+  // Simulate a new StopFailure arriving mid-send (higher failedAt on the same entry id).
+  const q = JSON.parse(readFileSync(${JSON.stringify(qFilePath)}, "utf8"));
+  if (q[0]) { q[0].failedAt += 5; }
+  writeFileSync(${JSON.stringify(qFilePath)}, JSON.stringify(q));
+  process.exit(0);
+}
+`,
+    );
+    chmodSync(t3Mid, 0o755);
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-mid",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+    ]);
+    c.clock += 40;
+    const midRes = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Mid,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    // Send succeeded, yet entry stays in queue because failedAt advanced mid-send!
+    expect(JSON.parse(midRes.out).sent).toHaveLength(1);
+    expect(JSON.parse(midRes.out).remaining).toBe(1);
+    const remainingQ = JSON.parse(readFileSync(qFilePath, "utf8")) as { sendingAt: number | null }[];
+    expect(remainingQ[0]?.sendingAt).toBeNull();
+    await runResume(c, ["clear", "--all", "--state", c.state]);
+
+    // Stale claim (> 300s) IS reclaimed and sent (CR-3).
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-stale-claim",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+    ]);
+    c.clock += 40;
+    const qStale = JSON.parse(readFileSync(qFilePath, "utf8")) as Record<string, unknown>[];
+    if (qStale[0]) {
+      qStale[0].sendingAt = c.clock - 310;
+    }
+    writeFileSync(qFilePath, JSON.stringify(qStale));
+    const reclaimed = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    expect(JSON.parse(reclaimed.out).sent).toEqual([
+      { threadId: "t-stale-claim", provider: "antigravity", category: "network" },
+    ]);
+  });
+
+  test("failed claude update defers during cooldown (never resumes without update), stderr URLs are redacted, and missing --t3-cli exits 2", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    // Missing --t3-cli is a clean usage error (CR-5).
+    const badCli = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      join(c.dir, "no-such-t3"),
+      "--no-scan-t3",
+    ]);
+    expect(badCli.status).toBe(2);
+    expect(badCli.err).toContain("executable not found");
+
+    // Failed claude update sets lastUpdateOk=false; 61s later drain defers (claude_update_cooldown) instead of sending! (CR-2)
+    const updateCount = join(c.dir, "update-fail.log");
+    const fakeClaude = join(c.dir, "bin", "claude");
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+if (process.argv[2] === "--version") { console.log("2.1.336 (Claude Code)"); process.exit(0); }
+appendFileSync(${JSON.stringify(updateCount)}, "fail\\n");
+process.stderr.write("update failed: see https://auth.example.com/secret?code=LEAK\\n");
+process.exit(1);
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-ver-cd",
+      "--provider",
+      "claude",
+      "--error",
+      "invalid_request",
+      "--details",
+      "version_too_old: run claude update",
+    ]);
+    const f1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--json",
+    ]);
+    expect(JSON.parse(f1.out).deferred[0].reason).toBe("claude_update_failed");
+    // 61s later (past 60s backoff, inside 300s update cooldown): MUST defer with claude_update_cooldown, NOT send!
+    c.clock += 61;
+    const f2 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--json",
+    ]);
+    const r2 = JSON.parse(f2.out);
+    expect(r2.sent).toEqual([]);
+    expect(r2.deferred[0].reason).toBe("claude_update_cooldown");
+
+    // Exhausted send failure printing a secret URL on stderr MUST redact it in JSON and history (CR-4).
+    const leakUrl = "https://auth.example.com/oauth/authorize?code=SECRET";
+    const t3Leak = join(c.dir, "t3-leak");
+    writeFileSync(
+      t3Leak,
+      `#!${process.execPath}
+if (process.argv[3] === "show") {
+  process.stdout.write(JSON.stringify({ thread: { threadId: process.argv[process.argv.length - 1], status: "failed", archived: false }, messages: [] }) + "\\n");
+  process.exit(0);
+}
+process.stderr.write("send failed: ${leakUrl}\\n");
+process.exit(1);
+`,
+    );
+    chmodSync(t3Leak, 0o755);
+    await runResume(c, ["clear", "--all", "--state", c.state]);
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-leak",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+      "--max-attempts",
+      "1",
+    ]);
+    c.clock += 40;
+    const leakRes = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Leak,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(leakRes.out).not.toContain(leakUrl);
+    expect(leakRes.out).toContain("<redacted-url>");
+    const hist = readFileSync(join(c.state, "resume-history.jsonl"), "utf8");
+    expect(hist).not.toContain(leakUrl);
+  });
+
+  test("covers RateLimited pace, thread_already_resumed, past ISO fallback, and persisted update cooldown (CR-7, CR-11)", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    const db = createT3Db(t3Home);
+
+    // Past ISO timestamp in text does not beat a later "try again in 5m" (CR-11).
+    const t0 = Date.UTC(2026, 11, 5, 12, 0, 0) / 1000;
+    expect(parseResetTime("[2026-12-05T11:55:00Z] HTTP 429; try again in 5m", t0, "UTC")).toEqual({
+      resetAt: t0 + 300,
+      kind: "duration",
+    });
+
+    // thread_already_resumed: newer completed run exists in SQLite -> skipped!
+    db.query(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES ('t-resumed', 'p1', 'R', 'claudeAgent', 'full-access', 'default', ?1, ?1, '{}')`,
+    ).run(isoUtc(NOW - 300));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_runs
+       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+       VALUES ('run-1', 't-resumed', 1, 'claudeAgent', 'failed', ?1, ?2, '{}')`,
+    ).run(isoUtc(NOW - 100), isoUtc(NOW - 50));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_runs
+       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+       VALUES ('run-2', 't-resumed', 2, 'claudeAgent', 'completed', ?1, ?2, '{}')`,
+    ).run(isoUtc(NOW - 10), isoUtc(NOW - 5));
+    db.close();
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-resumed",
+      "--provider",
+      "claude",
+      "--error",
+      "server_error",
+      "--run-id",
+      "run-1",
+    ]);
+    c.clock += 40;
+    const resumedSkip = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--json",
+    ]);
+    expect(JSON.parse(resumedSkip.out).skipped).toEqual([
+      { threadId: "t-resumed", reason: "thread_already_resumed" },
+    ]);
+
+    // Usage endpoint returning 429 defers Claude thread as provider_at_limit.
+    c.claudeResponse = () => new Response("", { status: 429, headers: { "retry-after": "180" } });
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-rl429",
+      "--provider",
+      "claude",
+      "--error",
+      "server_error",
+    ]);
+    c.clock += 40;
+    const rl = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(rl.out).sent).toEqual([]);
+    expect(JSON.parse(rl.out).deferred[0].reason).toBe("provider_at_limit");
+    c.claudeResponse = null;
+
+    // Successful claude update persists lastUpdateAt so a second client_version thread within 300s doesn't re-run it.
+    const updLog = join(c.dir, "upd-ok.log");
+    const fakeClaude = join(c.dir, "bin", "claude");
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+if (process.argv[2] === "--version") { console.log("2.1.336 (Claude Code)"); process.exit(0); }
+appendFileSync(${JSON.stringify(updLog)}, "ok\\n");
+process.exit(0);
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+    await runResume(c, ["clear", "--all", "--state", c.state]);
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-v1",
+      "--provider",
+      "claude",
+      "--error",
+      "invalid_request",
+      "--details",
+      "version_too_old: run claude update",
+    ]);
+    await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+    ]);
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-v2",
+      "--provider",
+      "claude",
+      "--error",
+      "invalid_request",
+      "--details",
+      "version_too_old: run claude update",
+    ]);
+    const second = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    expect(JSON.parse(second.out).sent).toHaveLength(1);
+    expect(JSON.parse(second.out).updated).toBe(false);
+    expect(readFileSync(updLog, "utf8").trim().split("\n")).toHaveLength(1);
   });
 
   test("CLI fallback skips starting threads, failed claude update sets cooldown, and clear removes pending-auth", async () => {

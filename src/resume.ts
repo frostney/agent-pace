@@ -53,7 +53,7 @@ import {
   t3HomeDirectory,
 } from "./resume-t3.ts";
 import { shellWords } from "./shell-words.ts";
-import { isoOrNull, isoUtc, parseIso } from "./time-format.ts";
+import { isoOrNull, isoUtc } from "./time-format.ts";
 import type { ReadingWithLanes, Source } from "./usage.ts";
 
 const DEFAULT_MAX_PER_DRAIN = 2;
@@ -62,7 +62,7 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_INTERVAL_S = 60;
 const RESET_BUFFER_S = 5;
 const UPDATE_COOLDOWN_S = 300;
-const CLAIM_TTL_S = 120;
+const CLAIM_TTL_S = 300;
 const HANDLED_RUN_TTL_S = 7 * 86400;
 const THREAD_BACKOFF_TTL_S = 3600;
 const AUTH_UNOBSERVED_WAIT_S = 300;
@@ -99,6 +99,7 @@ interface ResumeState {
   lastSentAtGlobal: number | null;
   lastSentAt: Record<string, number>;
   lastUpdateAt: number | null;
+  lastUpdateOk: boolean;
   handledRuns: Record<string, number>;
   threadBackoff: Record<string, ThreadBackoffRecord>;
 }
@@ -127,6 +128,7 @@ const emptyState = (): ResumeState => ({
   lastSentAtGlobal: null,
   lastSentAt: {},
   lastUpdateAt: null,
+  lastUpdateOk: true,
   handledRuns: {},
   threadBackoff: {},
 });
@@ -238,7 +240,7 @@ function entryToJson(e: ResumeEntry, redact = false): JsonObject {
     provider: e.provider,
     error: e.error,
     category: e.category,
-    details: redact && e.category === "oauth_expired" ? redactUrls(e.details) : e.details,
+    details: redact ? redactUrls(e.details) : e.details,
     resetAt: float(e.resetAt),
     resetKind: e.resetKind,
     readyAt: float(e.readyAt),
@@ -293,6 +295,7 @@ function readState(stateDir: string): ResumeState {
       lastSentAtGlobal: typeof raw.lastSentAtGlobal === "number" ? raw.lastSentAtGlobal : null,
       lastSentAt,
       lastUpdateAt: typeof raw.lastUpdateAt === "number" ? raw.lastUpdateAt : null,
+      lastUpdateOk: raw.lastUpdateOk !== false,
       handledRuns,
       threadBackoff,
     };
@@ -324,6 +327,7 @@ function writeState(stateDir: string, state: ResumeState, now: number): void {
     lastSentAtGlobal: float(state.lastSentAtGlobal),
     lastSentAt,
     lastUpdateAt: float(state.lastUpdateAt),
+    lastUpdateOk: state.lastUpdateOk,
     handledRuns,
     threadBackoff,
   };
@@ -353,7 +357,13 @@ function readPendingAuth(stateDir: string, provider: string): PendingAuthRecord 
 }
 
 function writePendingAuth(stateDir: string, record: PendingAuthRecord): string {
-  mkdirSync(pendingAuthDir(stateDir), { recursive: true, mode: 0o700 });
+  const dir = pendingAuthDir(stateDir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // ignore on filesystems without POSIX chmod
+  }
   const path = pendingAuthPath(stateDir, record.provider);
   const payload: JsonObject = {
     provider: record.provider,
@@ -464,15 +474,12 @@ function assessProviderFromReading(
   const creditsServing = credits?.drawing === true && (credits.left === null || credits.left > 0);
   const fullBlocking = assessments.filter((a) => !a.othersServe && a.used >= 100);
   if (fullBlocking.length > 0 && !creditsServing) {
+    const windowByName = new Map(reading.windows.map((w) => [w.name, w]));
     let latestReset: number | null = null;
     for (const a of fullBlocking) {
-      try {
-        const resetEpoch = parseIso(a.resetsAt.replaceAll("Z", "+00:00"));
-        if (latestReset === null || resetEpoch > latestReset) {
-          latestReset = resetEpoch;
-        }
-      } catch {
-        // ignore unparseable window reset
+      const resetEpoch = windowByName.get(a.window)?.resetsAt ?? null;
+      if (resetEpoch !== null && (latestReset === null || resetEpoch > latestReset)) {
+        latestReset = resetEpoch;
       }
     }
     return openPace(0, {
@@ -498,7 +505,7 @@ function assessProviderFromReading(
 }
 
 const AUTH_ERROR_RE =
-  /\b(?:token rejected|rejected the access key|expired\?|unauthorized|401|403|not signed in|authentication_failed|oauth|credentials?\b[^.\n]{0,30}\b(?:expired|invalid|missing|rejected))\b/i;
+  /\b(?:token rejected|expired\?|unauthorized|http\s+401|\b401\b|not signed in|authentication_failed|oauth\s+token\b[^.\n]{0,30}\bexpired|credentials?\b[^.\n]{0,30}\b(?:expired|invalid|missing|rejected))\b/i;
 
 async function readProviderPace(
   provider: string,
@@ -544,17 +551,27 @@ function spawnCaptured(
   if (line === null) {
     return { ok: false, detail: `${label}: ${stringRepr(name)} not found on PATH` };
   }
-  const result = Bun.spawnSync(line.cmd, {
-    ...line.options,
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: timeoutMs,
-  });
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync(line.cmd, {
+      ...line.options,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, detail: redactUrls(`${label} failed to start: ${msg}`) };
+  }
   if (result.exitedDueToTimeout) {
     return { ok: false, detail: `${label} timed out after ${numberText(timeoutMs / 1000)}s` };
   }
   if (result.exitCode !== 0) {
-    const err = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim();
-    return { ok: false, detail: err || `${label} exited ${numberText(result.exitCode ?? 1)}` };
+    const err =
+      (result.stderr?.toString("utf8") ?? "").trim() || (result.stdout?.toString("utf8") ?? "").trim();
+    return {
+      ok: false,
+      detail: redactUrls(err || `${label} exited ${numberText(result.exitCode ?? 1)}`),
+    };
   }
   return { ok: true, detail: null };
 }
@@ -565,11 +582,11 @@ function runAuthNotify(
   host: Host,
 ): { ok: boolean; detail: string | null } {
   const words = shellWords(command);
-  const [name, ...args] = words.length > 0 ? [...words, authFilePath] : [authFilePath];
+  const name = words[0];
   if (name === undefined) {
     return { ok: false, detail: "auth-notify command is empty" };
   }
-  return spawnCaptured(name, args, 30_000, "auth-notify", host);
+  return spawnCaptured(name, [...words.slice(1), authFilePath], 30_000, "auth-notify", host);
 }
 
 const runClaudeUpdate = (host: Host) => spawnCaptured("claude", ["update"], 120_000, "claude update", host);
@@ -652,7 +669,7 @@ options:
   --error TYPE       error type (default from stdin StopFailure JSON, else unknown)
   --details TEXT     error details used for classification and reset parsing
   --message TEXT     last assistant message (used only for reset parsing, never classification)
-  --reset-at TIME    explicit reset time (ISO 8601, epoch seconds, or duration like 2m)
+  --reset-at TIME    explicit reset time (ISO 8601 with Z or offset, epoch seconds, or duration like 2m)
   --session ID       native provider session id for SQLite thread lookup
   --run-id ID        T3 run id for deduplication
   --max-attempts N   maximum retry attempts (default ${numberText(DEFAULT_MAX_ATTEMPTS)})
@@ -816,6 +833,7 @@ async function recordFailedAttempt(
     const st = readState(stateDir);
     if (options.recordUpdateCooldown) {
       st.lastUpdateAt = now;
+      st.lastUpdateOk = false;
     }
     const idx = q.findIndex((e) => e.id === entryId);
     if (idx < 0) {
@@ -909,7 +927,11 @@ async function runEnqueue(argv: readonly string[], prog: string, host: Host): Pr
     (typeof stdinData.last_assistant_message === "string" ? stdinData.last_assistant_message : null);
   const provider = normalizeProvider(strFlag(f, "--provider") ?? "claude");
 
-  let threadId = strFlag(f, "--thread") ?? (host.env.T3CODE_THREAD_ID?.trim() || null);
+  const threadFlag = strFlag(f, "--thread");
+  if (threadFlag !== null && threadFlag.trim().length === 0) {
+    return usageFail(prog, ENQUEUE_USAGE(prog), "argument --thread: must not be empty", host);
+  }
+  let threadId = threadFlag?.trim() || host.env.T3CODE_THREAD_ID?.trim() || null;
   if (threadId === null && sessionId !== null) {
     threadId = lookupThreadBySessionId(t3Home, sessionId);
   }
@@ -1171,8 +1193,8 @@ async function drainOnce(
         continue;
       }
       const pending = readPendingAuth(opts.stateDir, e.provider);
-      if (pace?.hasCredentialProbe) {
-        const freshAfterFail = pace.observedAt !== null && pace.observedAt > e.failedAt + 5;
+      if (pace?.hasCredentialProbe && pace.observedAt !== null) {
+        const freshAfterFail = pace.observedAt > e.failedAt + 5;
         const confirmedRecovery =
           pending?.authFailedObserved === true || now - e.failedAt >= AUTH_UNOBSERVED_WAIT_S;
         if (freshAfterFail && confirmedRecovery) {
@@ -1383,21 +1405,21 @@ async function drainOnce(
     }
 
     // Claim entry under brief lock before inspecting/updating/sending so concurrent drains never double-send.
-    const claimed = await withResumeLock(opts.stateDir, () => {
+    const claim = await withResumeLock(opts.stateDir, () => {
       const nowClaim = host.now();
       const q = readQueue(opts.stateDir);
       const target = q.find((e) => e.id === candidate.id);
       if (!target) {
-        return false;
+        return null;
       }
       if (target.sendingAt !== null && nowClaim - target.sendingAt < CLAIM_TTL_S) {
-        return false;
+        return null;
       }
       target.sendingAt = nowClaim;
       writeQueue(opts.stateDir, q);
-      return true;
+      return { claimTime: nowClaim, claimedFailedAt: target.failedAt };
     });
-    if (!claimed) {
+    if (claim === null) {
       deferred.push({
         threadId: candidate.threadId,
         reason: "already_claimed",
@@ -1439,32 +1461,49 @@ async function drainOnce(
       continue;
     }
 
-    // Client-version error: run `claude update` only after confirming the thread will be resumed,
-    // and record cooldown on both success and failure.
+    // Client-version error: run `claude update` only after confirming the thread will be resumed.
+    // Never send a resume while a failed update is still in its cooldown window.
+    let activeClaimTime = claim.claimTime;
     if (candidate.category === "client_version" && candidate.provider === "claude") {
       const nowForUpdate = host.now();
-      if (
-        snapshotState.lastUpdateAt === null ||
-        nowForUpdate - snapshotState.lastUpdateAt >= UPDATE_COOLDOWN_S
-      ) {
+      const inCooldown =
+        snapshotState.lastUpdateAt !== null && nowForUpdate - snapshotState.lastUpdateAt < UPDATE_COOLDOWN_S;
+      if (inCooldown && !snapshotState.lastUpdateOk) {
+        const cooldownEnd = (snapshotState.lastUpdateAt as number) + UPDATE_COOLDOWN_S;
+        await withResumeLock(opts.stateDir, () => {
+          const q = readQueue(opts.stateDir);
+          const target = q.find((e) => e.id === candidate.id);
+          if (target) {
+            target.sendingAt = null;
+            target.readyAt = Math.max(target.readyAt, cooldownEnd);
+            writeQueue(opts.stateDir, q);
+          }
+        });
+        deferred.push({
+          threadId: candidate.threadId,
+          reason: "claude_update_cooldown",
+          readyAt: isoUtc(cooldownEnd),
+        });
+        continue;
+      }
+      if (!inCooldown) {
         const updateRes = runClaudeUpdate(host);
         snapshotState.lastUpdateAt = nowForUpdate;
+        snapshotState.lastUpdateOk = updateRes.ok;
         if (!updateRes.ok) {
+          const safeDetail = redactUrls(updateRes.detail) ?? "claude update failed";
           const failRes = await recordFailedAttempt(
             opts.stateDir,
             candidate.id,
             candidate.threadId,
             candidate.provider,
-            updateRes.detail ?? "claude update failed",
+            safeDetail,
             60,
             nowForUpdate,
             { recordUpdateCooldown: true },
           );
           if (failRes.outcome === "exhausted") {
-            exhausted.push({
-              threadId: candidate.threadId,
-              reason: updateRes.detail ?? "claude update failed",
-            });
+            exhausted.push({ threadId: candidate.threadId, reason: safeDetail });
           } else {
             deferred.push({
               threadId: candidate.threadId,
@@ -1475,6 +1514,21 @@ async function drainOnce(
           continue;
         }
         updatedClaude = true;
+        // Persist successful update cooldown and renew claim timestamp before sending.
+        const nowRenew = host.now();
+        await withResumeLock(opts.stateDir, () => {
+          const q = readQueue(opts.stateDir);
+          const target = q.find((e) => e.id === candidate.id);
+          if (target) {
+            target.sendingAt = nowRenew;
+            writeQueue(opts.stateDir, q);
+          }
+          const st = readState(opts.stateDir);
+          st.lastUpdateAt = nowForUpdate;
+          st.lastUpdateOk = true;
+          writeState(opts.stateDir, st, nowRenew);
+        });
+        activeClaimTime = nowRenew;
         appendHistory(opts.stateDir, {
           time: isoUtc(nowForUpdate),
           action: "update_ran",
@@ -1497,9 +1551,20 @@ async function drainOnce(
     const nowAfter = host.now();
     if (sendRes.ok) {
       await withResumeLock(opts.stateDir, () => {
-        const q = readQueue(opts.stateDir).filter((e) => e.id !== candidate.id);
+        const q = readQueue(opts.stateDir);
+        const idx = q.findIndex((e) => e.id === candidate.id);
+        if (idx >= 0) {
+          const current = q[idx] as ResumeEntry;
+          // Remove only if no newer StopFailure merged into this entry while the lock was released.
+          if (current.failedAt === claim.claimedFailedAt && current.sendingAt === activeClaimTime) {
+            q.splice(idx, 1);
+          } else {
+            current.sendingAt = null;
+          }
+        }
         const st = readState(opts.stateDir);
         st.lastUpdateAt = snapshotState.lastUpdateAt;
+        st.lastUpdateOk = snapshotState.lastUpdateOk;
         st.lastSentAtGlobal = nowAfter;
         st.lastSentAt[candidate.provider] = nowAfter;
         if (candidate.runId) {
@@ -1533,17 +1598,18 @@ async function drainOnce(
         attempt: candidate.attempts + 1,
       });
     } else {
+      const safeDetail = redactUrls(sendRes.detail) ?? "t3 thread send failed";
       const failRes = await recordFailedAttempt(
         opts.stateDir,
         candidate.id,
         candidate.threadId,
         candidate.provider,
-        sendRes.detail ?? "t3 thread send failed",
+        safeDetail,
         30,
         nowAfter,
       );
       if (failRes.outcome === "exhausted") {
-        exhausted.push({ threadId: candidate.threadId, reason: sendRes.detail ?? "t3 thread send failed" });
+        exhausted.push({ threadId: candidate.threadId, reason: safeDetail });
       } else {
         deferred.push({
           threadId: candidate.threadId,
@@ -1682,10 +1748,18 @@ async function runDrain(argv: readonly string[], prog: string, host: Host): Prom
     }
   }
 
+  const authNotifyFlag = strFlag(f, "--auth-notify");
+  if (authNotifyFlag !== null && authNotifyFlag.trim().length === 0) {
+    return usageFail(prog, usage, "argument --auth-notify: must not be empty", host);
+  }
+  const t3CliFlag = strFlag(f, "--t3-cli");
+  const t3Cli = resolveT3Cli(host, t3CliFlag);
+  if (t3CliFlag !== null && t3Cli === null) {
+    return usageFail(prog, usage, `argument --t3-cli: executable not found: ${stringRepr(t3CliFlag)}`, host);
+  }
   const t3HomeFlag = strFlag(f, "--t3-home");
   const t3Home = t3HomeDirectory(host.env, t3HomeFlag);
-  const explicitT3Home = t3HomeFlag !== null || Boolean(host.env.T3CODE_HOME);
-  const t3Cli = resolveT3Cli(host, strFlag(f, "--t3-cli"));
+  const explicitT3Home = Boolean(t3HomeFlag?.trim() || host.env.T3CODE_HOME?.trim());
   const watch = boolFlag(f, "--watch");
   const jsonOut = boolFlag(f, "--json");
 

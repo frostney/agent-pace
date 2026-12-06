@@ -52,7 +52,7 @@ const CLIENT_VERSION_RE =
   /\b(?:version_too_old|claude\s+update|update\s+claude(?:\s+code)?|upgrade\s+claude(?:\s+code)?|version\b[^.\n]{0,80}\b(?:too\s+old|no\s+longer\s+supported|unsupported|required|outdated)|outdated\s+(?:client|cli|version)|minimum\s+(?:required\s+)?version)\b/i;
 
 const OAUTH_EXPIRED_RE =
-  /\b(?:authentication_failed|authentication_error|oauth_org_not_allowed|account_on_hold|verification_required|cloud_credential_error|auth_error|session_stale_relogin|oauth\s+token\b[^.\n]{0,40}\bexpired|token\s+(?:has\s+)?expired|invalid_grant|re-?authenticate|login\s+required|not\s+signed\s+in|unauthorized|http\s+401)\b/i;
+  /\b(?:authentication_failed|authentication_error|oauth_org_not_allowed|account_on_hold|verification_required|cloud_credential_error|auth_error|session_stale_relogin|oauth\s+token\b[^.\n]{0,40}\bexpired|token\s+(?:has\s+)?expired|invalid_grant|re-?authenticate|login\s+required|not\s+signed\s+in|unauthorized|http\s+401|\b401\b)\b/i;
 
 const NON_RETRYABLE_RE =
   /\b(?:cyberPolicy|flagged\s+for\s+possible\s+cybersecurity\s+risk|model_not_found|invalid_request_error|invalid_request|prompt\s+is\s+too\s+long|context\s+length\s+exceeded|request_too_large|permission_error|policy_blocked)\b/i;
@@ -362,7 +362,7 @@ function parseClockFields(
   return { hour, minute };
 }
 
-const ISO_EMBEDDED_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/;
+const ISO_EMBEDDED_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/g;
 const ISO_DATE_ONLY_RE = /\b(?:resets?|until|after|on)\s+(\d{4}-\d{2}-\d{2})\b/gi;
 
 // Strict unit pattern: milliseconds before minutes/seconds; word boundary prevents "500ms" -> 500m
@@ -521,10 +521,21 @@ export function parseResetTime(
   }
 
   // 2. Embedded or full ISO 8601 timestamp with time and offset/Z.
-  const isoMatch = ISO_EMBEDDED_RE.exec(trimmed);
-  if (isoMatch?.[1]) {
+  // For free-form error details, skip past ISO timestamps (e.g. log prefixes) in favor of a
+  // later future timestamp or reset phrase; keep a past ISO only if explicitly passed (--reset-at)
+  // or if no future candidate is found.
+  let pastIsoFallback: ParsedReset | null = null;
+  ISO_EMBEDDED_RE.lastIndex = 0;
+  for (let m = ISO_EMBEDDED_RE.exec(trimmed); m !== null; m = ISO_EMBEDDED_RE.exec(trimmed)) {
+    if (!m[1]) {
+      continue;
+    }
     try {
-      return { resetAt: parseIso(isoMatch[1].replaceAll("Z", "+00:00")), kind: "iso" };
+      const epoch = parseIso(m[1].replaceAll("Z", "+00:00"));
+      if (options.allowBareEpoch || epoch > observedAt) {
+        return { resetAt: epoch, kind: "iso" };
+      }
+      pastIsoFallback ??= { resetAt: epoch, kind: "iso" };
     } catch {
       // fall through
     }
@@ -645,7 +656,7 @@ export function parseResetTime(
     }
   }
 
-  return null;
+  return pastIsoFallback;
 }
 
 /**

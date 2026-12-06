@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { commandLine, type Host, homeDirectory, hostEnv } from "./host.ts";
 import { numberText } from "./python-format.ts";
 import { isRecord } from "./python-json.ts";
-import { isAutoResumeMessage } from "./resume-parse.ts";
+import { isAutoResumeMessage, redactUrls } from "./resume-parse.ts";
 import { parseIso } from "./time-format.ts";
 
 export interface ScannedT3Failure {
@@ -99,7 +99,8 @@ function isExecutableFile(path: string): boolean {
  */
 export function resolveT3Cli(host: Host, explicit?: string | null): string | null {
   if (explicit && explicit.trim().length > 0) {
-    return explicit.trim();
+    const trimmed = explicit.trim();
+    return isExecutableFile(trimmed) ? trimmed : null;
   }
   const fromEnv = host.env.T3CODE_CLI_PATH;
   if (fromEnv && isExecutableFile(fromEnv)) {
@@ -354,6 +355,9 @@ export function inspectViaSqlite(
   }
 }
 
+const THREAD_NOT_FOUND_RE =
+  /\b(?:thread\b[^\n]{0,40}\b(?:not found|does not exist)|unknown thread|no such thread)\b/i;
+
 function inspectViaCli(
   t3Cli: string,
   t3Home: string,
@@ -368,21 +372,26 @@ function inspectViaCli(
     args.push("--base-dir", t3Home);
   }
   args.push("--", threadId);
-  const result = Bun.spawnSync([t3Cli, ...args], {
-    env: hostEnv(host),
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 15_000,
-  });
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync([t3Cli, ...args], {
+      env: hostEnv(host),
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 15_000,
+    });
+  } catch {
+    return { action: "proceed" };
+  }
   if (result.exitCode !== 0) {
-    const errText = result.stderr.toString("utf8").toLowerCase();
-    if (errText.includes("not found") || errText.includes("does not exist")) {
+    const errText = result.stderr?.toString("utf8") ?? "";
+    if (THREAD_NOT_FOUND_RE.test(errText)) {
       return { action: "skip", reason: "thread_not_found" };
     }
     return { action: "proceed" };
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(result.stdout.toString("utf8"));
+    parsed = JSON.parse(result.stdout?.toString("utf8") ?? "");
   } catch {
     return { action: "proceed" };
   }
@@ -465,17 +474,27 @@ export function sendT3Resume(
     args.push("--base-dir", t3Home);
   }
   args.push("--", threadId, message);
-  const result = Bun.spawnSync([t3Cli, ...args], {
-    env: hostEnv(host),
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 30_000,
-  });
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync([t3Cli, ...args], {
+      env: hostEnv(host),
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, detail: redactUrls(`t3 thread send failed to start: ${msg}`) };
+  }
   if (result.exitedDueToTimeout) {
     return { ok: false, detail: "t3 thread send timed out after 30s" };
   }
   if (result.exitCode !== 0) {
-    const err = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim();
-    return { ok: false, detail: err || `t3 thread send exited ${numberText(result.exitCode ?? 1)}` };
+    const err =
+      (result.stderr?.toString("utf8") ?? "").trim() || (result.stdout?.toString("utf8") ?? "").trim();
+    return {
+      ok: false,
+      detail: redactUrls(err || `t3 thread send exited ${numberText(result.exitCode ?? 1)}`),
+    };
   }
   return { ok: true, detail: null };
 }

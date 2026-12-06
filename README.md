@@ -526,10 +526,37 @@ limits, transient API/network errors, outdated client versions, or OAuth expiry:
 ```sh
 agent-pace resume enqueue                  # read Claude Code StopFailure hook JSON on stdin
 agent-pace resume drain                    # scan local T3 failures and resume ready threads
+agent-pace resume drain --watch            # poll every 60s instead of running from a timer
 agent-pace resume status                   # inspect queued threads and pending OAuth handoffs
-agent-pace resume clear --all              # clear the queue
+agent-pace resume clear --all              # clear the queue and pending auth files
 ```
 
+Wire Claude Code's `StopFailure` hook in `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=\"$HOME/.local/bin/agent-pace\"; if [ -x \"$p\" ]; then \"$p\" resume enqueue 2>/dev/null || true; fi",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Schedule `agent-pace resume drain` every minute via a systemd user timer (Linux), a launchd
+agent (macOS), cron, or `agent-pace resume drain --watch`.
+- **First-run baseline:** when `drain` runs for the first time with no `resume-state.json` and
+  no `--scan-since`, it records the current time as the T3 SQLite scan watermark so older
+  historical failures are not woken up. Pass `--scan-since 1h` (or an ISO timestamp/date) to
+  include earlier failed runs.
 - **Reset parsing:** waits until the parsed reset time passes — durations for hub 429s
   (`Retry-After`, `try again in 3m 20s`, `resets in 2h 15m`), clock times for session limits
   (`resets 5pm (UTC)`, `resets 3:30pm (Europe/Berlin)`), dates for weekly limits (`resets Dec 10,
@@ -542,14 +569,22 @@ agent-pace resume clear --all              # clear the queue
   can tell them apart from user prompts. Threads where the user posted since the error, or that
   are running, archived, deleted, or already resumed, are skipped.
 - **Recovery actions:** transient network and provider errors retry with exponential backoff;
-  client-version errors run `claude update` before resuming; OAuth expiries never loop resumes or
-  write sign-in links into messages, writing a `0600` pending-auth file and invoking
-  `--auth-notify` once per provider until a fresh credential check recovers after the failure (or
-  a fallback timeout for providers without a credential probe).
+  client-version errors run `claude update` before resuming (and defer through cooldown if the
+  update fails); OAuth expiries never loop resumes or write sign-in links into messages, writing
+  a `0600` pending-auth file and invoking `--auth-notify` once per provider until a fresh
+  credential check recovers after the failure (or a fallback timeout when no credential probe
+  can succeed).
 - **Providers and known gap:** `drain` reads T3 Code's `userdata/statev2.sqlite` in read-only mode
   so failed Codex and Antigravity runs are covered alongside Claude Code's `StopFailure` hook.
   Desktop-app and standalone CLI sessions without a T3 thread ID are recorded as unresumable in
   `resume-history.jsonl` without failing the hook.
+- **Options and environment:** `enqueue` takes `--thread`, `--provider`, `--error`, `--details`,
+  `--message`, `--reset-at`, `--session`, `--run-id`, `--max-attempts`, `--t3-home`, `--state`,
+  `--no-stdin`, and `--json`, reading `T3CODE_THREAD_ID` and `T3CODE_HOME` when flags are
+  omitted. `drain` takes `--state`, `--t3-home`, `--t3-cli` (falling back to `T3CODE_CLI_PATH`,
+  `t3` on `PATH`, then `~/.t3/bin/t3`), `--max-per-drain`, `--stagger`, `--max-attempts`,
+  `--auth-notify`, `--no-scan-t3`, `--scan-since`, `--skip-pace-check`, `--dry-run`, `--watch`,
+  `--interval`, and `--json`.
 
 ## Credentials and the endpoints it reads
 
