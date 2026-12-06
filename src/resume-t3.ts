@@ -20,12 +20,16 @@ export interface ScannedT3Failure {
   readonly code: string | null;
   readonly message: string | null;
   readonly resetAt: number | null;
+  readonly limitRecoveryArmed: boolean;
+  readonly settled: boolean;
 }
 
 export type ThreadSkipReason =
   | "thread_archived_or_deleted"
+  | "thread_settled"
   | "thread_running"
   | "thread_already_resumed"
+  | "t3_limit_recovery_armed"
   | "user_posted_since_error"
   | "thread_not_found";
 
@@ -83,6 +87,61 @@ export function t3HomeDirectory(env: Host["env"], explicit?: string | null): str
 
 function t3StateDbPath(t3Home: string): string {
   return join(t3Home, "userdata", "statev2.sqlite");
+}
+
+interface ThreadPayloadInfo {
+  readonly settledOverride: string | null;
+  readonly limitRecoveryRunId: string | null;
+  readonly limitRecoveryAutoResume: boolean;
+}
+
+const NO_THREAD_PAYLOAD: ThreadPayloadInfo = {
+  settledOverride: null,
+  limitRecoveryRunId: null,
+  limitRecoveryAutoResume: false,
+};
+
+function parseThreadPayload(raw: string | null | undefined): ThreadPayloadInfo {
+  if (!raw) {
+    return NO_THREAD_PAYLOAD;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return NO_THREAD_PAYLOAD;
+    }
+    const settledOverride = typeof parsed.settledOverride === "string" ? parsed.settledOverride : null;
+    const rec = isRecord(parsed.limitRecovery) ? parsed.limitRecovery : null;
+    const limitRecoveryRunId = rec && typeof rec.runId === "string" ? rec.runId : null;
+    const limitRecoveryAutoResume = rec !== null && rec.autoResume === true;
+    return { settledOverride, limitRecoveryRunId, limitRecoveryAutoResume };
+  } catch {
+    return NO_THREAD_PAYLOAD;
+  }
+}
+
+function isLimitRecoveryArmed(
+  info: ThreadPayloadInfo,
+  latestRunId: string | null,
+  latestStatus: string,
+): boolean {
+  return (
+    info.limitRecoveryAutoResume &&
+    info.limitRecoveryRunId !== null &&
+    latestStatus === "failed" &&
+    latestRunId === info.limitRecoveryRunId
+  );
+}
+
+function threadsTableHasPayloadJson(db: Database): boolean {
+  try {
+    const cols = db.query("PRAGMA table_info(orchestration_v2_projection_threads)").all() as {
+      name?: unknown;
+    }[];
+    return cols.some((c) => c.name === "payload_json");
+  } catch {
+    return false;
+  }
 }
 
 function isExecutableFile(path: string): boolean {
@@ -196,9 +255,11 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
     return [];
   }
   try {
+    const hasThreadPayload = threadsTableHasPayloadJson(db);
+    const threadPayloadCol = hasThreadPayload ? ", t.payload_json AS thread_payload_json" : "";
     const rows = db
       .query(
-        `SELECT t.thread_id, r.run_id, r.provider, r.completed_at, ti.payload_json
+        `SELECT t.thread_id, r.run_id, r.provider, r.completed_at, ti.payload_json${threadPayloadCol}
          FROM orchestration_v2_projection_threads t
          JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
          LEFT JOIN orchestration_v2_projection_turn_items ti
@@ -220,6 +281,7 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
       provider: string;
       completed_at: string;
       payload_json: string | null;
+      thread_payload_json?: string | null;
     }[];
 
     const byRun = new Map<string, ScannedT3Failure>();
@@ -228,6 +290,9 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
       if (completedAt === null || completedAt <= sinceEpochSec) {
         continue;
       }
+      const threadInfo = parseThreadPayload(row.thread_payload_json);
+      const limitRecoveryArmed = isLimitRecoveryArmed(threadInfo, row.run_id, "failed");
+      const settled = threadInfo.settledOverride === "settled";
       let failureClass: string | null = null;
       let code: string | null = null;
       let message: string | null = null;
@@ -257,6 +322,8 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
           code,
           message,
           resetAt,
+          limitRecoveryArmed,
+          settled,
         });
       }
     }
@@ -287,14 +354,26 @@ export function inspectViaSqlite(
     return null;
   }
   try {
+    const hasThreadPayload = threadsTableHasPayloadJson(db);
+    const threadPayloadCol = hasThreadPayload ? ", payload_json" : "";
     const thread = db
-      .query(`SELECT archived_at, deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ?1`)
-      .get(threadId) as { archived_at: string | null; deleted_at: string | null } | null;
+      .query(
+        `SELECT archived_at, deleted_at${threadPayloadCol} FROM orchestration_v2_projection_threads WHERE thread_id = ?1`,
+      )
+      .get(threadId) as {
+      archived_at: string | null;
+      deleted_at: string | null;
+      payload_json?: string | null;
+    } | null;
     if (thread === null) {
       return null;
     }
     if (thread.archived_at !== null || thread.deleted_at !== null) {
       return { action: "skip", reason: "thread_archived_or_deleted" };
+    }
+    const threadInfo = parseThreadPayload(thread.payload_json);
+    if (threadInfo.settledOverride === "settled") {
+      return { action: "skip", reason: "thread_settled" };
     }
 
     const active = db
@@ -341,6 +420,9 @@ export function inspectViaSqlite(
       )
       .get(threadId) as { run_id: string; status: string; requested_at: string } | null;
     if (latestRun !== null) {
+      if (isLimitRecoveryArmed(threadInfo, latestRun.run_id, latestRun.status)) {
+        return { action: "skip", reason: "t3_limit_recovery_armed" };
+      }
       const reqAt = parseIsoOrNull(latestRun.requested_at);
       if (runId !== null && latestRun.run_id !== runId && latestRun.status !== "failed") {
         return { action: "skip", reason: "thread_already_resumed" };
@@ -405,6 +487,10 @@ function inspectViaCli(
   if (thread) {
     if (thread.archived === true) {
       return { action: "skip", reason: "thread_archived_or_deleted" };
+    }
+    // `t3 thread show --json` exposes `settled: boolean` (not `settledOverride` or `limitRecovery`).
+    if (thread.settled === true) {
+      return { action: "skip", reason: "thread_settled" };
     }
     const status = typeof thread.status === "string" ? thread.status : "";
     if (ACTIVE_RUN_STATUSES.has(status)) {

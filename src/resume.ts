@@ -1080,6 +1080,7 @@ async function drainOnce(
   let snapshotQueue: ResumeEntry[] = [];
   let snapshotState: ResumeState = emptyState();
   let scanned = 0;
+  const skipped: { threadId: string; reason: string }[] = [];
 
   await withResumeLock(opts.stateDir, () => {
     const now = host.now();
@@ -1106,6 +1107,22 @@ async function drainOnce(
             details: f.message,
             failureClass: f.failureClass,
           });
+          if (f.settled || f.limitRecoveryArmed) {
+            const skipReason = f.settled ? "thread_settled" : "t3_limit_recovery_armed";
+            snapshotState.handledRuns[f.runId] = now;
+            skipped.push({ threadId: f.threadId, reason: skipReason });
+            if (!opts.dryRun) {
+              appendHistory(opts.stateDir, {
+                time: isoUtc(now),
+                action: "skipped",
+                reason: skipReason,
+                threadId: f.threadId,
+                provider: f.provider,
+                category,
+              });
+            }
+            continue;
+          }
           if (category === "non_retryable") {
             snapshotState.handledRuns[f.runId] = now;
             continue;
@@ -1165,7 +1182,6 @@ async function drainOnce(
   }
 
   const sent: { threadId: string; provider: string; category: string }[] = [];
-  const skipped: { threadId: string; reason: string }[] = [];
   const deferred: { threadId: string; reason: string; readyAt: string }[] = [];
   const authNotified: string[] = [];
   const exhausted: { threadId: string; reason: string }[] = [];

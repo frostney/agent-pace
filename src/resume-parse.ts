@@ -49,10 +49,10 @@ export function isAutoResumeMessage(text: string): boolean {
 }
 
 const CLIENT_VERSION_RE =
-  /\b(?:version_too_old|claude\s+update|update\s+claude(?:\s+code)?|upgrade\s+claude(?:\s+code)?|version\b[^.\n]{0,80}\b(?:too\s+old|no\s+longer\s+supported|unsupported|required|outdated)|outdated\s+(?:client|cli|version)|minimum\s+(?:required\s+)?version)\b/i;
+  /\b(?:version_too_old|claude\s+update|update\s+claude(?:\s+code)?|upgrade\s+claude(?:\s+code)?|version\b(?:[^.\n]|\.(?=\d)){0,80}\b(?:too\s+old|no\s+longer\s+supported|unsupported|required|outdated)|outdated\s+(?:client|cli|version)|minimum\s+(?:required\s+)?version)\b/i;
 
 const OAUTH_EXPIRED_RE =
-  /\b(?:authentication_failed|authentication_error|oauth_org_not_allowed|account_on_hold|verification_required|cloud_credential_error|auth_error|session_stale_relogin|oauth\s+token\b[^.\n]{0,40}\bexpired|token\s+(?:has\s+)?expired|invalid_grant|re-?authenticate|login\s+required|not\s+signed\s+in|unauthorized|http\s+401|\b401\b)\b/i;
+  /\b(?:authentication_failed|authentication_error|oauth_org_not_allowed|account_on_hold|verification_required|validation_required|cloud_credential_error|auth_error|session_stale_relogin|verify\s+your\s+(?:google\s+)?account|oauth\s+token\b[^.\n]{0,40}\bexpired|token\s+(?:has\s+)?expired|invalid_grant|re-?authenticate|login\s+required|not\s+signed\s+in|unauthorized|http\s+401|\b401\b)\b/i;
 
 const NON_RETRYABLE_RE =
   /\b(?:cyberPolicy|flagged\s+for\s+possible\s+cybersecurity\s+risk|model_not_found|invalid_request_error|invalid_request|prompt\s+is\s+too\s+long|context\s+length\s+exceeded|request_too_large|permission_error|policy_blocked)\b/i;
@@ -61,7 +61,7 @@ const RATE_LIMIT_RE =
   /\b(?:rate_limit|rate_limit_error|usage_limit|billing_error|overloaded|overloaded_error|api_error_429|xunavailable|too\s+many\s+requests|hit\s+your\s+limit|usage\s+limit|spend\s+limit|quota\s+(?:limit|exceeded)|no\s+capacity\s+available|capacity\s+exhausted|http\s+429|http\s+529|\b429\b|\b529\b)\b/i;
 
 const NETWORK_RE =
-  /\b(?:server_error|transport_error|timeout_error|econnrefused|econnreset|etimedout|enotfound|eai_again|epipe|connection\s+(?:refused|reset|failed|closed|lost)|network\s+error|fetch\s+failed|socket\s+hang\s+up|responseStreamDisconnected|process_exited_nonzero|stopped\s+this\s+turn\s+because\s+of\s+an\s+error|api_error|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|http\s+50[0234]|\b50[0234]\b)\b/i;
+  /\b(?:server_error|transport_error|timeout_error|econnrefused|econnreset|etimedout|enotfound|eai_again|epipe|connection\s+(?:refused|reset|failed|closed|lost)|network\s+error|fetch\s+failed|socket\s+hang\s+up|responseStreamDisconnected|process_exited_nonzero|oom_kill|out\s+of\s+memory|event\s+stream\s+closed|stream\s+closed\s+unexpectedly|timed\s+out\s+while\s+starting|sent\s+nothing\s+for\s+\d+\s+minutes?|exited\s+with\s+code\s+\d+|stopped\s+this\s+turn\s+because\s+of\s+an\s+error|api_error|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|http\s+50[0234]|\b50[0234]\b)\b/i;
 
 /**
  * Maps structured hook error fields (`error`, `code`, `failureClass`, `details`) to a resume
