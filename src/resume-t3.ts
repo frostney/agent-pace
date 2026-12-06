@@ -122,14 +122,15 @@ function parseThreadPayload(raw: string | null | undefined): ThreadPayloadInfo {
 
 function isLimitRecoveryArmed(
   info: ThreadPayloadInfo,
-  runId: string | null,
   latestRunId: string | null,
   latestStatus: string,
 ): boolean {
-  if (!info.limitRecoveryAutoResume || info.limitRecoveryRunId === null || latestStatus !== "failed") {
-    return false;
-  }
-  return runId === null ? latestRunId === info.limitRecoveryRunId : runId === info.limitRecoveryRunId;
+  return (
+    info.limitRecoveryAutoResume &&
+    info.limitRecoveryRunId !== null &&
+    latestStatus === "failed" &&
+    latestRunId === info.limitRecoveryRunId
+  );
 }
 
 function threadsTableHasPayloadJson(db: Database): boolean {
@@ -290,7 +291,7 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: H
         continue;
       }
       const threadInfo = parseThreadPayload(row.thread_payload_json);
-      const limitRecoveryArmed = isLimitRecoveryArmed(threadInfo, row.run_id, row.run_id, "failed");
+      const limitRecoveryArmed = isLimitRecoveryArmed(threadInfo, row.run_id, "failed");
       const settled = threadInfo.settledOverride === "settled";
       let failureClass: string | null = null;
       let code: string | null = null;
@@ -419,7 +420,7 @@ export function inspectViaSqlite(
       )
       .get(threadId) as { run_id: string; status: string; requested_at: string } | null;
     if (latestRun !== null) {
-      if (isLimitRecoveryArmed(threadInfo, runId, latestRun.run_id, latestRun.status)) {
+      if (isLimitRecoveryArmed(threadInfo, latestRun.run_id, latestRun.status)) {
         return { action: "skip", reason: "t3_limit_recovery_armed" };
       }
       const reqAt = parseIsoOrNull(latestRun.requested_at);

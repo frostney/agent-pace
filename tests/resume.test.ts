@@ -1907,6 +1907,47 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
       { threadId: "thr-armed", reason: "t3_limit_recovery_armed" },
       { threadId: "thr-settled", reason: "thread_settled" },
     ]);
+
+    // Round 3 CR-1: a stale queued entry with an older runId is still skipped when T3 has armed the thread's latest failed run.
+    const enqOlder = await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "thr-armed",
+      "--provider",
+      "claude",
+      "--error",
+      "rate_limit",
+      "--run-id",
+      "run-older-before-rearm",
+      "--reset-at",
+      String(c.clock - 10),
+      "--json",
+    ]);
+    expect(enqOlder.status).toBe(0);
+    const dOlder = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    expect(dOlder.status).toBe(0);
+    expect(JSON.parse(dOlder.out).sent).toEqual([]);
+    expect(JSON.parse(dOlder.out).skipped).toEqual([
+      { threadId: "thr-armed", reason: "t3_limit_recovery_armed" },
+    ]);
   });
 
   test("skips a queued usage-limit run once T3 arms limitRecovery before send, and tolerates schemas without thread payload_json", async () => {
