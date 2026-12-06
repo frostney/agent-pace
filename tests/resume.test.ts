@@ -17,6 +17,8 @@ import {
   formatResumeMessage,
   isAutoResumeMessage,
   parseResetTime,
+  parseSinceTime,
+  redactUrls,
 } from "../src/resume-parse.ts";
 import { isoUtc } from "../src/time-format.ts";
 import { Case, iso, NOW } from "./harness.ts";
@@ -249,8 +251,37 @@ describe("ResumeParse", () => {
     });
   });
 
+  test("handles edge-case durations, clock/date priority, and --scan-since lookback", () => {
+    const t0 = Date.UTC(2026, 11, 5, 12, 0, 0) / 1000;
+    expect(parseResetTime("retrying in 500ms", t0, "UTC")).toEqual({
+      resetAt: t0 + 1,
+      kind: "duration",
+    });
+    expect(parseResetTime("in 5h window, resets 3am (UTC)", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 6, 3, 0, 0) / 1000,
+      kind: "clock",
+    });
+    expect(parseResetTime("after 2 retries, resets 5pm (UTC)", t0, "UTC")).toEqual({
+      resetAt: Date.UTC(2026, 11, 5, 17, 0, 0) / 1000,
+      kind: "clock",
+    });
+    expect(parseResetTime("resets in 3 months", t0, "UTC")).toBeNull();
+    expect(parseSinceTime("2h", t0, "UTC")).toBe(t0 - 7200);
+    expect(parseSinceTime("2026-12-05", t0, "UTC")).toBe(Date.UTC(2026, 11, 5, 0, 0, 0) / 1000);
+    expect(parseSinceTime("2026-12-05T10:30:00Z", t0, "UTC")).toBe(Date.UTC(2026, 11, 5, 10, 30, 0) / 1000);
+  });
+
   test("classifies errors, extracts sign-in URLs, and marks auto-resume prompts", () => {
     expect(classifyFailure({ error: "rate_limit" })).toBe("rate_limit");
+    expect(classifyFailure({ error: "rate_limit", details: "update Claude Code or unauthorized" })).toBe(
+      "rate_limit",
+    );
+    expect(classifyFailure({ error: "unknown", details: "something completely unrelated" })).toBe(
+      "non_retryable",
+    );
+    expect(redactUrls("visit http://a.test/x and https://b.test/y")).toBe(
+      "visit <redacted-url> and <redacted-url>",
+    );
     expect(classifyFailure({ error: "billing_error", details: "spend limit reached" })).toBe("rate_limit");
     expect(classifyFailure({ error: "overloaded" })).toBe("rate_limit");
     expect(classifyFailure({ error: "server_error", details: "HTTP 503" })).toBe("network");
@@ -952,11 +983,289 @@ appendFileSync(${JSON.stringify(notifyLog)}, file + "\\n" + readFileSync(file, "
     expect(parsed.entry.threadId).toBe("thread-from-db");
   });
 
-  test("preserves existing help and rejects resume under claude-pace", async () => {
+  test("enforces global --max-per-drain and --stagger across mixed providers", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    for (const [tid, prov] of [
+      ["t-c", "claude"],
+      ["t-x", "codex"],
+      ["t-a", "antigravity"],
+    ] as const) {
+      await runResume(c, [
+        "enqueue",
+        "--no-stdin",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--thread",
+        tid,
+        "--provider",
+        prov,
+        "--error",
+        "server_error",
+      ]);
+    }
+
+    c.clock += 40;
+    const d1 = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--max-per-drain",
+      "2",
+      "--stagger",
+      "25",
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--json",
+    ]);
+    const r1 = JSON.parse(d1.out);
+    expect(r1.sent).toHaveLength(2);
+    expect(r1.remaining).toBe(1);
+    expect(d1.sleeps).toEqual([25]);
+  });
+
+  test("claim lock prevents a second drain from sending an in-flight entry, and --dry-run previews scans", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    const db = createT3Db(t3Home);
+
+    db.query(
+      `INSERT INTO orchestration_v2_projection_threads
+       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+       VALUES ('t-dry', 'p1', 'Dry', 'antigravity', 'full-access', 'default', ?1, ?1, '{}')`,
+    ).run(isoUtc(NOW - 100));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_runs
+       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+       VALUES ('run-dry', 't-dry', 1, 'antigravity', 'failed', ?1, ?2, '{}')`,
+    ).run(isoUtc(NOW - 100), isoUtc(NOW - 60));
+    db.query(
+      `INSERT INTO orchestration_v2_projection_turn_items
+       (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+       VALUES ('ti-dry', 't-dry', 'run-dry', 1, 'error', 'failed', ?1, ?2)`,
+    ).run(
+      isoUtc(NOW - 60),
+      JSON.stringify({
+        type: "error",
+        failure: {
+          class: "provider_error",
+          message: "Antigravity stopped this turn because of an error.",
+          code: null,
+        },
+      }),
+    );
+    db.close();
+
+    const dry = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--scan-since",
+      "1h",
+      "--dry-run",
+      "--json",
+    ]);
+    const dryJson = JSON.parse(dry.out);
+    expect(dryJson.scanned).toBe(1);
+    expect(dryJson.sent).toEqual([{ threadId: "t-dry", provider: "antigravity", category: "network" }]);
+    expect(existsSync(t3Log)).toBe(false);
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-claimed",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+    ]);
+    c.clock += 40;
+    const qFile = join(c.state, "resume-queue.json");
+    const q = JSON.parse(readFileSync(qFile, "utf8")) as Record<string, unknown>[];
+    if (q[0]) {
+      q[0].sendingAt = c.clock;
+    }
+    writeFileSync(qFile, JSON.stringify(q));
+    const claimedRes = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(claimedRes.out).sent).toEqual([]);
+    expect(JSON.parse(claimedRes.out).deferred[0].reason).toBe("already_claimed");
+  });
+
+  test("CLI fallback skips starting threads, failed claude update sets cooldown, and clear removes pending-auth", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log, {
+      showJson: {
+        "t-starting": {
+          thread: { threadId: "t-starting", status: "starting", archived: false },
+          messages: [],
+        },
+      },
+    });
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-starting",
+      "--provider",
+      "antigravity",
+      "--error",
+      "server_error",
+    ]);
+    c.clock += 40;
+    const skipRes = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    expect(JSON.parse(skipRes.out).skipped).toEqual([{ threadId: "t-starting", reason: "thread_running" }]);
+
+    const updateCount = join(c.dir, "update-count.log");
+    const fakeClaude = join(c.dir, "bin", "claude");
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+if (process.argv[2] === "--version") { console.log("2.1.336 (Claude Code)"); process.exit(0); }
+appendFileSync(${JSON.stringify(updateCount)}, "fail\\n");
+process.stderr.write("update network error\\n");
+process.exit(1);
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-ver-fail",
+      "--provider",
+      "claude",
+      "--error",
+      "invalid_request",
+      "--details",
+      "version_too_old: run claude update",
+    ]);
+    const updFail = await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--skip-pace-check",
+      "--json",
+    ]);
+    expect(JSON.parse(updFail.out).deferred[0].reason).toBe("claude_update_failed");
+    expect(readFileSync(updateCount, "utf8").trim().split("\n")).toHaveLength(1);
+
+    await runResume(c, [
+      "enqueue",
+      "--no-stdin",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--thread",
+      "t-auth-clear",
+      "--provider",
+      "antigravity",
+      "--error",
+      "authentication_failed",
+    ]);
+    await runResume(c, [
+      "drain",
+      "--state",
+      c.state,
+      "--t3-home",
+      t3Home,
+      "--t3-cli",
+      t3Cli,
+      "--no-scan-t3",
+      "--json",
+    ]);
+    const agAuthFile = join(c.state, "pending-auth", "antigravity.json");
+    expect(existsSync(agAuthFile)).toBe(true);
+
+    const clr = await runResume(c, ["clear", "--all", "--state", c.state, "--json"]);
+    expect(clr.status).toBe(0);
+    expect(existsSync(agAuthFile)).toBe(false);
+  });
+
+  test("argument validation, usage errors, and existing help parity", async () => {
     const [out] = await c.runPace("--help");
     expect(out).not.toContain("resume");
     const [, err] = await c.runAs("claude-pace", "resume");
     expect(err).toContain("unrecognized arguments: resume");
     expect(c.status).toBe(2);
+
+    const bare = await runResume(c, []);
+    expect(bare.status).toBe(2);
+    expect(bare.out).toBe("");
+    expect(bare.err).toContain("usage: agent-pace resume");
+    expect(bare.err).toContain("required: subcommand");
+
+    const bogus = await runResume(c, ["status", "--bogus"]);
+    expect(bogus.status).toBe(2);
+    expect(bogus.err).toContain("unrecognized arguments: --bogus");
+
+    const badBool = await runResume(c, ["status", "--json=1"]);
+    expect(badBool.status).toBe(2);
+    expect(badBool.err).toContain("ignored explicit argument");
+
+    const badReset = await runResume(c, ["enqueue", "--no-stdin", "--reset-at", "not-a-time"]);
+    expect(badReset.status).toBe(2);
+    expect(badReset.err).toContain("invalid reset time");
+
+    const enqHelp = await runResume(c, ["enqueue", "--help"]);
+    expect(enqHelp.status).toBe(0);
+    expect(enqHelp.out).toContain("--max-attempts");
   });
 });

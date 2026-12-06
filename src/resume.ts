@@ -15,14 +15,17 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { creditsOf, laneSupply, type PaceOptions, type WindowAssessment } from "./assess.ts";
-import { RateLimited } from "./errors.ts";
+import { defaultPaceOptions } from "./arguments.ts";
+import { creditsOf, laneSupply, type WindowAssessment } from "./assess.ts";
+import { RateLimited, survivableErrorText } from "./errors.ts";
 import { withLock } from "./file-lock.ts";
 import { commandLine, defaultStateDirectory, type Host } from "./host.ts";
+import { inPool } from "./hub.ts";
 import { numberText, parseFloatText, parseIntText, stringRepr } from "./python-format.ts";
 import { dumps, float, isRecord, type Json, type JsonObject } from "./python-json.ts";
 import { assessReading, readSource } from "./readings.ts";
@@ -31,13 +34,17 @@ import {
   classifyFailure,
   extractSignInUrl,
   formatResumeMessage,
+  isValidCategory,
+  isValidResetKind,
   parseResetTime,
+  parseSinceTime,
   type ResetKind,
   type ResumeCategory,
   redactUrls,
 } from "./resume-parse.ts";
 import {
   inspectT3ThreadState,
+  inspectViaSqlite,
   lookupThreadBySessionId,
   normalizeProvider,
   resolveT3Cli,
@@ -46,10 +53,8 @@ import {
   t3HomeDirectory,
 } from "./resume-t3.ts";
 import { shellWords } from "./shell-words.ts";
-import { isoOrNull, isoUtc } from "./time-format.ts";
+import { isoOrNull, isoUtc, parseIso } from "./time-format.ts";
 import type { ReadingWithLanes, Source } from "./usage.ts";
-
-class UsageError extends Error {}
 
 const DEFAULT_MAX_PER_DRAIN = 2;
 const DEFAULT_STAGGER_S = 30;
@@ -57,14 +62,17 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_INTERVAL_S = 60;
 const RESET_BUFFER_S = 5;
 const UPDATE_COOLDOWN_S = 300;
+const CLAIM_TTL_S = 120;
 const HANDLED_RUN_TTL_S = 7 * 86400;
 const THREAD_BACKOFF_TTL_S = 3600;
+const AUTH_UNOBSERVED_WAIT_S = 300;
+const AUTH_RETRY_FALLBACK_S = 1800;
+const HISTORY_LIMIT_BYTES = 5 * 1024 * 1024;
 
 export interface ResumeEntry {
   readonly id: string;
-  readonly threadId: string | null;
+  readonly threadId: string;
   readonly provider: string;
-  readonly surface: "t3" | "non-t3";
   readonly error: string;
   readonly category: ResumeCategory;
   readonly details: string | null;
@@ -78,8 +86,7 @@ export interface ResumeEntry {
   status: "queued" | "awaiting_auth";
   readonly runId: string | null;
   readonly sessionId: string | null;
-  readonly cwd: string | null;
-  lastError: string | null;
+  sendingAt: number | null;
 }
 
 interface ThreadBackoffRecord {
@@ -89,6 +96,7 @@ interface ThreadBackoffRecord {
 
 interface ResumeState {
   lastScanAt: number | null;
+  lastSentAtGlobal: number | null;
   lastSentAt: Record<string, number>;
   lastUpdateAt: number | null;
   handledRuns: Record<string, number>;
@@ -101,6 +109,7 @@ interface PendingAuthRecord {
   readonly signInUrl: string | null;
   readonly detectedAt: number;
   notifiedAt: number | null;
+  authFailedObserved: boolean;
 }
 
 interface ProviderPaceState {
@@ -108,40 +117,44 @@ interface ProviderPaceState {
   readonly poolReadyAt: number | null;
   readonly allowedBatch: number;
   readonly authFailed: boolean;
-  readonly authDetail: string | null;
   readonly signInUrl: string | null;
   readonly observedAt: number | null;
+  readonly hasCredentialProbe: boolean;
 }
 
-function emptyState(): ResumeState {
-  return {
-    lastScanAt: null,
-    lastSentAt: {},
-    lastUpdateAt: null,
-    handledRuns: {},
-    threadBackoff: {},
-  };
-}
+const emptyState = (): ResumeState => ({
+  lastScanAt: null,
+  lastSentAtGlobal: null,
+  lastSentAt: {},
+  lastUpdateAt: null,
+  handledRuns: {},
+  threadBackoff: {},
+});
 
-function queuePath(stateDir: string): string {
-  return join(stateDir, "resume-queue.json");
-}
+const openPace = (allowedBatch: number, overrides: Partial<ProviderPaceState> = {}): ProviderPaceState => ({
+  atLimit: false,
+  poolReadyAt: null,
+  allowedBatch,
+  authFailed: false,
+  signInUrl: null,
+  observedAt: null,
+  hasCredentialProbe: false,
+  ...overrides,
+});
 
-function statePath(stateDir: string): string {
-  return join(stateDir, "resume-state.json");
-}
-
-function historyPath(stateDir: string): string {
-  return join(stateDir, "resume-history.jsonl");
-}
-
-function pendingAuthDir(stateDir: string): string {
-  return join(stateDir, "pending-auth");
-}
+const queuePath = (stateDir: string) => join(stateDir, "resume-queue.json");
+const statePath = (stateDir: string) => join(stateDir, "resume-state.json");
+const historyPath = (stateDir: string) => join(stateDir, "resume-history.jsonl");
+const pendingAuthDir = (stateDir: string) => join(stateDir, "pending-auth");
 
 function pendingAuthPath(stateDir: string, provider: string): string {
   const safe = provider.replace(/[^A-Za-z0-9_.-]/g, "_") || "unknown";
   return join(pendingAuthDir(stateDir), `${safe}.json`);
+}
+
+function withResumeLock<T>(stateDir: string, body: () => Promise<T> | T): Promise<T> {
+  mkdirSync(stateDir, { recursive: true });
+  return withLock(join(stateDir, ".resume.lock"), body);
 }
 
 function writePrivateAtomic(path: string, content: string): void {
@@ -158,6 +171,13 @@ function writePrivateAtomic(path: string, content: string): void {
 function appendHistory(stateDir: string, record: JsonObject): void {
   mkdirSync(stateDir, { recursive: true });
   const path = historyPath(stateDir);
+  try {
+    if (existsSync(path) && statSync(path).size >= HISTORY_LIMIT_BYTES) {
+      renameSync(path, `${path}.1`);
+    }
+  } catch {
+    // rotation is best-effort
+  }
   const fd = openSync(path, "a", 0o600);
   try {
     writeSync(fd, `${dumps(record)}\n`);
@@ -174,19 +194,26 @@ function readQueue(stateDir: string): ResumeEntry[] {
     }
     const out: ResumeEntry[] = [];
     for (const item of raw) {
-      if (!isRecord(item) || typeof item.id !== "string" || typeof item.provider !== "string") {
+      if (
+        !isRecord(item) ||
+        typeof item.id !== "string" ||
+        typeof item.threadId !== "string" ||
+        !item.threadId ||
+        typeof item.provider !== "string"
+      ) {
         continue;
       }
+      const category: ResumeCategory = isValidCategory(item.category) ? item.category : "network";
+      const resetKind: ResetKind | null = isValidResetKind(item.resetKind) ? item.resetKind : null;
       out.push({
         id: item.id,
-        threadId: typeof item.threadId === "string" ? item.threadId : null,
+        threadId: item.threadId,
         provider: item.provider,
-        surface: item.surface === "non-t3" ? "non-t3" : "t3",
         error: typeof item.error === "string" ? item.error : "unknown",
-        category: (typeof item.category === "string" ? item.category : "network") as ResumeCategory,
+        category,
         details: typeof item.details === "string" ? item.details : null,
         resetAt: typeof item.resetAt === "number" ? item.resetAt : null,
-        resetKind: (typeof item.resetKind === "string" ? item.resetKind : null) as ResetKind | null,
+        resetKind,
         readyAt: typeof item.readyAt === "number" ? item.readyAt : 0,
         failedAt: typeof item.failedAt === "number" ? item.failedAt : 0,
         enqueuedAt: typeof item.enqueuedAt === "number" ? item.enqueuedAt : 0,
@@ -195,8 +222,7 @@ function readQueue(stateDir: string): ResumeEntry[] {
         status: item.status === "awaiting_auth" ? "awaiting_auth" : "queued",
         runId: typeof item.runId === "string" ? item.runId : null,
         sessionId: typeof item.sessionId === "string" ? item.sessionId : null,
-        cwd: typeof item.cwd === "string" ? item.cwd : null,
-        lastError: typeof item.lastError === "string" ? item.lastError : null,
+        sendingAt: typeof item.sendingAt === "number" ? item.sendingAt : null,
       });
     }
     return out;
@@ -210,7 +236,6 @@ function entryToJson(e: ResumeEntry, redact = false): JsonObject {
     id: e.id,
     threadId: e.threadId,
     provider: e.provider,
-    surface: e.surface,
     error: e.error,
     category: e.category,
     details: redact && e.category === "oauth_expired" ? redactUrls(e.details) : e.details,
@@ -224,8 +249,7 @@ function entryToJson(e: ResumeEntry, redact = false): JsonObject {
     status: e.status,
     runId: e.runId,
     sessionId: e.sessionId,
-    cwd: e.cwd,
-    lastError: e.lastError,
+    sendingAt: float(e.sendingAt),
   };
 }
 
@@ -266,6 +290,7 @@ function readState(stateDir: string): ResumeState {
     }
     return {
       lastScanAt: typeof raw.lastScanAt === "number" ? raw.lastScanAt : null,
+      lastSentAtGlobal: typeof raw.lastSentAtGlobal === "number" ? raw.lastSentAtGlobal : null,
       lastSentAt,
       lastUpdateAt: typeof raw.lastUpdateAt === "number" ? raw.lastUpdateAt : null,
       handledRuns,
@@ -296,6 +321,7 @@ function writeState(stateDir: string, state: ResumeState, now: number): void {
   }
   const payload: JsonObject = {
     lastScanAt: float(state.lastScanAt),
+    lastSentAtGlobal: float(state.lastSentAtGlobal),
     lastSentAt,
     lastUpdateAt: float(state.lastUpdateAt),
     handledRuns,
@@ -319,6 +345,7 @@ function readPendingAuth(stateDir: string, provider: string): PendingAuthRecord 
       signInUrl: typeof raw.signInUrl === "string" ? raw.signInUrl : null,
       detectedAt: typeof raw.detectedAt === "number" ? raw.detectedAt : 0,
       notifiedAt: typeof raw.notifiedAt === "number" ? raw.notifiedAt : null,
+      authFailedObserved: raw.authFailedObserved === true,
     };
   } catch {
     return null;
@@ -334,18 +361,14 @@ function writePendingAuth(stateDir: string, record: PendingAuthRecord): string {
     signInUrl: record.signInUrl,
     detectedAt: float(record.detectedAt),
     notifiedAt: float(record.notifiedAt),
+    authFailedObserved: record.authFailedObserved,
   };
   writePrivateAtomic(path, `${dumps(payload)}\n`);
   return path;
 }
 
-function clearPendingAuth(stateDir: string, provider: string): boolean {
-  const path = pendingAuthPath(stateDir, provider);
-  if (!existsSync(path)) {
-    return false;
-  }
-  rmSync(path, { force: true });
-  return true;
+function clearPendingAuth(stateDir: string, provider: string): void {
+  rmSync(pendingAuthPath(stateDir, provider), { force: true });
 }
 
 function listPendingAuth(stateDir: string): PendingAuthRecord[] {
@@ -358,8 +381,7 @@ function listPendingAuth(stateDir: string): PendingAuthRecord[] {
     if (!name.endsWith(".json")) {
       continue;
     }
-    const provider = name.slice(0, -5);
-    const rec = readPendingAuth(stateDir, provider);
+    const rec = readPendingAuth(stateDir, name.slice(0, -5));
     if (rec !== null) {
       out.push(rec);
     }
@@ -367,15 +389,52 @@ function listPendingAuth(stateDir: string): PendingAuthRecord[] {
   return out.sort((a, b) => a.provider.localeCompare(b.provider));
 }
 
-function defaultPaceOptions(stateDir: string): PaceOptions {
+function initialDelayFor(category: ResumeCategory, resetAt: number | null, baseTime: number): number {
+  if (category === "rate_limit") {
+    return resetAt !== null ? Math.max(0, resetAt + RESET_BUFFER_S - baseTime) : 60;
+  }
+  if (category === "network") {
+    return backoffSeconds(1, 30);
+  }
+  if (category === "max_output_tokens") {
+    return 15;
+  }
+  return 0;
+}
+
+function newEntry(input: {
+  readonly threadId: string;
+  readonly provider: string;
+  readonly error: string;
+  readonly category: ResumeCategory;
+  readonly details: string | null;
+  readonly resetAt: number | null;
+  readonly resetKind: ResetKind | null;
+  readonly failedAt: number;
+  readonly enqueuedAt: number;
+  readonly maxAttempts: number;
+  readonly runId: string | null;
+  readonly sessionId: string | null;
+}): ResumeEntry {
+  const delay = initialDelayFor(input.category, input.resetAt, input.failedAt);
   return {
-    target: 100,
-    band: 3,
-    plan: "fill",
-    reserve: 10,
-    redeemMargin: 2,
-    laneHours: 1,
-    state: stateDir,
+    id: randomUUID().slice(0, 8),
+    threadId: input.threadId,
+    provider: input.provider,
+    error: input.error,
+    category: input.category,
+    details: input.details,
+    resetAt: input.resetAt,
+    resetKind: input.resetKind,
+    readyAt: input.failedAt + delay,
+    failedAt: input.failedAt,
+    enqueuedAt: input.enqueuedAt,
+    attempts: 0,
+    maxAttempts: input.category === "max_output_tokens" ? Math.min(input.maxAttempts, 2) : input.maxAttempts,
+    status: input.category === "oauth_expired" ? "awaiting_auth" : "queued",
+    runId: input.runId,
+    sessionId: input.sessionId,
+    sendingAt: null,
   };
 }
 
@@ -386,25 +445,18 @@ function assessProviderFromReading(
   maxPerDrain: number,
 ): ProviderPaceState {
   const observedAt = reading.pool?.observedAt ?? reading.windows[0]?.observedAt ?? null;
-  // Check if every active hub account is currently cooling down (e.g. transient 429s).
   if (reading.pool) {
-    const activeAccounts = reading.pool.accounts.filter(
-      (a) => a.state === "ok" && (a.weight === null || a.weight > 0),
-    );
+    const activeAccounts = reading.pool.accounts.filter(inPool);
     if (activeAccounts.length > 0 && activeAccounts.every((a) => a.coolingDown)) {
       const untils = activeAccounts
         .map((a) => a.coolingUntil)
         .filter((t): t is number => t !== null && t > now);
-      const earliest = untils.length > 0 ? Math.min(...untils) : now + 60;
-      return {
+      return openPace(0, {
         atLimit: true,
-        poolReadyAt: earliest,
-        allowedBatch: 0,
-        authFailed: false,
-        authDetail: null,
-        signInUrl: null,
+        poolReadyAt: untils.length > 0 ? Math.min(...untils) : now + 60,
         observedAt,
-      };
+        hasCredentialProbe: true,
+      });
     }
   }
 
@@ -414,51 +466,39 @@ function assessProviderFromReading(
   if (fullBlocking.length > 0 && !creditsServing) {
     let latestReset: number | null = null;
     for (const a of fullBlocking) {
-      const resetEpoch = parseResetTime(a.resetsAt, now, "UTC")?.resetAt ?? null;
-      if (resetEpoch !== null && (latestReset === null || resetEpoch > latestReset)) {
-        latestReset = resetEpoch;
+      try {
+        const resetEpoch = parseIso(a.resetsAt.replaceAll("Z", "+00:00"));
+        if (latestReset === null || resetEpoch > latestReset) {
+          latestReset = resetEpoch;
+        }
+      } catch {
+        // ignore unparseable window reset
       }
     }
-    return {
+    return openPace(0, {
       atLimit: true,
       poolReadyAt: latestReset,
-      allowedBatch: 0,
-      authFailed: false,
-      authDetail: null,
-      signInUrl: null,
       observedAt,
-    };
+      hasCredentialProbe: true,
+    });
   }
 
   const [headroom] = laneSupply(assessments);
   const activeLanes = reading.lanes.active;
   let allowedBatch: number;
   if (headroom === null) {
-    // Measuring: follow agent-pace's rule of starting at most 1-2 lanes.
     allowedBatch = Math.min(maxPerDrain, 2);
   } else if (headroom > 0) {
     allowedBatch = Math.min(maxPerDrain, Math.max(1, Math.floor(headroom)));
   } else {
-    // Pacing never stops all work a provider can take: keep 1 lane if 0 are active.
     allowedBatch = activeLanes === 0 ? 1 : 0;
   }
 
-  return {
-    atLimit: false,
-    poolReadyAt: null,
-    allowedBatch,
-    authFailed: false,
-    authDetail: null,
-    signInUrl: null,
-    observedAt,
-  };
+  return openPace(allowedBatch, { observedAt, hasCredentialProbe: true });
 }
 
-function isAuthErrorMessage(text: string): boolean {
-  return /\b(?:token rejected|expired\?|unauthorized|401|not signed in|authentication_failed|oauth)\b/i.test(
-    text,
-  );
-}
+const AUTH_ERROR_RE =
+  /\b(?:token rejected|rejected the access key|expired\?|unauthorized|401|403|not signed in|authentication_failed|oauth|credentials?\b[^.\n]{0,30}\b(?:expired|invalid|missing|rejected))\b/i;
 
 async function readProviderPace(
   provider: string,
@@ -468,15 +508,7 @@ async function readProviderPace(
   skipPaceCheck: boolean,
 ): Promise<ProviderPaceState> {
   if (skipPaceCheck || (provider !== "claude" && provider !== "codex")) {
-    return {
-      atLimit: false,
-      poolReadyAt: null,
-      allowedBatch: maxPerDrain,
-      authFailed: false,
-      authDetail: null,
-      signInUrl: null,
-      observedAt: null,
-    };
+    return openPace(maxPerDrain);
   }
   const source: Source = provider;
   const now = host.now();
@@ -487,39 +519,44 @@ async function readProviderPace(
   } catch (error) {
     if (error instanceof RateLimited) {
       const retry = error.retryAfter && /^\d+$/.test(error.retryAfter) ? Number(error.retryAfter) : 600;
-      return {
-        atLimit: true,
-        poolReadyAt: now + retry,
-        allowedBatch: 0,
-        authFailed: false,
-        authDetail: null,
-        signInUrl: null,
-        observedAt: null,
-      };
+      return openPace(0, { atLimit: true, poolReadyAt: now + retry, hasCredentialProbe: true });
     }
     const msg = error instanceof Error ? error.message : String(error);
-    if (isAuthErrorMessage(msg)) {
-      return {
-        atLimit: false,
-        poolReadyAt: null,
-        allowedBatch: 0,
+    if (AUTH_ERROR_RE.test(msg)) {
+      return openPace(0, {
         authFailed: true,
-        authDetail: msg,
         signInUrl: extractSignInUrl(msg),
-        observedAt: null,
-      };
+        hasCredentialProbe: true,
+      });
     }
-    // Transient reading failure: do not block resumes that already have their own parsed reset.
-    return {
-      atLimit: false,
-      poolReadyAt: null,
-      allowedBatch: maxPerDrain,
-      authFailed: false,
-      authDetail: null,
-      signInUrl: null,
-      observedAt: null,
-    };
+    return openPace(maxPerDrain, { hasCredentialProbe: true });
   }
+}
+
+function spawnCaptured(
+  name: string,
+  args: readonly string[],
+  timeoutMs: number,
+  label: string,
+  host: Host,
+): { ok: boolean; detail: string | null } {
+  const line = commandLine(name, args, host);
+  if (line === null) {
+    return { ok: false, detail: `${label}: ${stringRepr(name)} not found on PATH` };
+  }
+  const result = Bun.spawnSync(line.cmd, {
+    ...line.options,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs,
+  });
+  if (result.exitedDueToTimeout) {
+    return { ok: false, detail: `${label} timed out after ${numberText(timeoutMs / 1000)}s` };
+  }
+  if (result.exitCode !== 0) {
+    const err = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim();
+    return { ok: false, detail: err || `${label} exited ${numberText(result.exitCode ?? 1)}` };
+  }
+  return { ok: true, detail: null };
 }
 
 function runAuthNotify(
@@ -529,146 +566,157 @@ function runAuthNotify(
 ): { ok: boolean; detail: string | null } {
   const words = shellWords(command);
   const [name, ...args] = words.length > 0 ? [...words, authFilePath] : [authFilePath];
-  const line = name === undefined ? null : commandLine(name, args, host);
-  if (line === null) {
-    return { ok: false, detail: `auth-notify command not found: ${stringRepr(name ?? "")}` };
+  if (name === undefined) {
+    return { ok: false, detail: "auth-notify command is empty" };
   }
-  const result = Bun.spawnSync(line.cmd, {
-    ...line.options,
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 30_000,
-  });
-  if (result.exitedDueToTimeout) {
-    return { ok: false, detail: "auth-notify timed out after 30s" };
-  }
-  if (result.exitCode !== 0) {
-    const err = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim();
-    return { ok: false, detail: err || `auth-notify exited ${numberText(result.exitCode ?? 1)}` };
-  }
-  return { ok: true, detail: null };
+  return spawnCaptured(name, args, 30_000, "auth-notify", host);
 }
 
-function runClaudeUpdate(host: Host): { ok: boolean; detail: string | null } {
-  const line = commandLine("claude", ["update"], host);
-  if (line === null) {
-    return { ok: false, detail: "claude binary not found on PATH" };
+const runClaudeUpdate = (host: Host) => spawnCaptured("claude", ["update"], 120_000, "claude update", host);
+
+// Table-driven option parsing modelled on parseHubArgs.
+interface OptionDef {
+  readonly flag: string;
+  readonly kind: "bool" | "value";
+}
+
+type ParsedFlags =
+  | { readonly kind: "help" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "ok"; readonly flags: Record<string, string | boolean> };
+
+function parseFlags(argv: readonly string[], defs: readonly OptionDef[]): ParsedFlags {
+  const byFlag = new Map<string, OptionDef>(defs.map((d) => [d.flag, d]));
+  const out: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    if (arg === "-h" || arg === "--help") {
+      return { kind: "help" };
+    }
+    const eq = arg.indexOf("=");
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    const def = byFlag.get(name);
+    if (def === undefined) {
+      return { kind: "error", message: `unrecognized arguments: ${arg}` };
+    }
+    if (def.kind === "bool") {
+      if (eq >= 0) {
+        return {
+          kind: "error",
+          message: `argument ${name}: ignored explicit argument ${stringRepr(arg.slice(eq + 1))}`,
+        };
+      }
+      out[name] = true;
+      continue;
+    }
+    const value = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
+    if (value === undefined) {
+      return { kind: "error", message: `argument ${name}: expected one argument` };
+    }
+    out[name] = value;
   }
-  const result = Bun.spawnSync(line.cmd, {
-    ...line.options,
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 120_000,
-  });
-  if (result.exitedDueToTimeout) {
-    return { ok: false, detail: "claude update timed out after 120s" };
-  }
-  if (result.exitCode !== 0) {
-    const err = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim();
-    return { ok: false, detail: err || `claude update exited ${numberText(result.exitCode ?? 1)}` };
-  }
-  return { ok: true, detail: null };
+  return { kind: "ok", flags: out };
 }
 
-function enqueueHelp(prog: string): string {
-  return [
-    `usage: ${prog} enqueue [-h] [--thread ID] [--provider NAME] [--error TYPE]`,
-    `       [--details TEXT] [--message TEXT] [--reset-at TIME] [--session ID]`,
-    `       [--cwd PATH] [--run-id ID] [--t3-home DIR] [--state DIR] [--no-stdin] [--json]`,
-    "",
-    "Record a failed agent turn (Claude Code StopFailure hook JSON on stdin, or flags)",
-    "in the local resume queue. Non-T3 sessions (such as desktop-app sessions) are logged",
-    "as unresumable without failing the hook.",
-    "",
-  ].join("\n");
-}
+const strFlag = (flags: Record<string, string | boolean>, name: string): string | null =>
+  typeof flags[name] === "string" ? (flags[name] as string) : null;
 
-function drainHelp(prog: string): string {
-  return [
-    `usage: ${prog} drain [-h] [--state DIR] [--t3-home DIR] [--t3-cli PATH]`,
-    `       [--max-per-drain N] [--stagger SECONDS] [--max-attempts N]`,
-    `       [--auth-notify CMD] [--no-scan-t3] [--scan-since TIME]`,
-    `       [--skip-pace-check] [--dry-run] [--watch] [--interval SECONDS] [--json]`,
-    "",
-    "Drain the local resume queue after resets and backoffs pass, paced across threads.",
-    "Also scans T3 Code's read-only SQLite state for newly failed runs across Claude,",
-    "Codex, and Antigravity threads.",
-    "",
-  ].join("\n");
-}
+const boolFlag = (flags: Record<string, string | boolean>, name: string): boolean => flags[name] === true;
 
-function statusHelp(prog: string): string {
-  return [
-    `usage: ${prog} status [-h] [--state DIR] [--json]`,
-    "",
-    "Show queued threads, pending OAuth expiries (without printing sign-in URLs),",
-    "and resume state.",
-    "",
-  ].join("\n");
-}
+const ROOT_USAGE = (prog: string) => `usage: ${prog} [-h] {enqueue,drain,status,clear}\n`;
+const ROOT_HELP = (prog: string) =>
+  `${ROOT_USAGE(prog)}
+Queue and pace automatic resumes for T3 Code threads that ended on usage limits,
+transient API/network errors, outdated client versions, or OAuth expiry.
 
-function clearHelp(prog: string): string {
-  return [
-    `usage: ${prog} clear [-h] [--thread ID] [--all] [--state DIR] [--json]`,
-    "",
-    "Remove one thread or all entries from the resume queue.",
-    "",
-  ].join("\n");
-}
+subcommands:
+  enqueue   Append a failed turn (StopFailure hook stdin or flags) to the queue
+  drain     Scan T3 failures and resume ready threads with pacing and backoff
+  status    Inspect the current queue and pending auth handoffs
+  clear     Remove queued entries and pending auth files
+`;
 
-function rootHelp(prog: string): string {
-  return [
-    `usage: ${prog} [-h] {enqueue,drain,status,clear}`,
-    "",
-    "Queue and pace automatic resumes for T3 Code threads that ended on usage limits,",
-    "transient API/network errors, outdated client versions, or OAuth expiry.",
-    "",
-    "subcommands:",
-    "  enqueue   Append a failed turn (StopFailure hook stdin or flags) to the queue",
-    "  drain     Scan T3 failures and resume ready threads with pacing and backoff",
-    "  status    Inspect the current queue and pending auth handoffs",
-    "  clear     Remove queued entries",
-    "",
-  ].join("\n");
-}
+const ENQUEUE_USAGE = (prog: string) =>
+  `usage: ${prog} [-h] [--thread ID] [--provider NAME] [--error TYPE] [--details TEXT] [--message TEXT] [--reset-at TIME] [--session ID] [--run-id ID] [--max-attempts N] [--t3-home DIR] [--state DIR] [--no-stdin] [--json]\n`;
 
-function takeFlagValue(
-  argv: readonly string[],
-  index: number,
-  flag: string,
-): { value: string; next: number } {
-  const arg = argv[index] ?? "";
-  const eq = arg.indexOf("=");
-  if (eq >= 0) {
-    return { value: arg.slice(eq + 1), next: index + 1 };
-  }
-  const value = argv[index + 1];
-  if (value === undefined) {
-    throw new UsageError(`error: argument ${flag}: expected one argument`);
-  }
-  return { value, next: index + 2 };
-}
+const ENQUEUE_HELP = (prog: string, host: Host) =>
+  `${ENQUEUE_USAGE(prog)}
+Record a failed agent turn (Claude Code StopFailure hook JSON on stdin, or flags)
+in the local resume queue. Non-T3 sessions (such as desktop-app sessions) are logged
+as unresumable without failing the hook.
 
-function parseNonNegativeInt(raw: string, flag: string): number {
-  const n = parseIntText(raw);
-  if (n === null || n < 0) {
-    throw new UsageError(`error: argument ${flag}: invalid non-negative integer: ${stringRepr(raw)}`);
-  }
-  return n;
-}
+options:
+  -h, --help         show this help message and exit
+  --thread ID        T3 thread id (defaults to $T3CODE_THREAD_ID or SQLite lookup by --session)
+  --provider NAME    provider name: claude, codex, antigravity (default claude)
+  --error TYPE       error type (default from stdin StopFailure JSON, else unknown)
+  --details TEXT     error details used for classification and reset parsing
+  --message TEXT     last assistant message (used only for reset parsing, never classification)
+  --reset-at TIME    explicit reset time (ISO 8601, epoch seconds, or duration like 2m)
+  --session ID       native provider session id for SQLite thread lookup
+  --run-id ID        T3 run id for deduplication
+  --max-attempts N   maximum retry attempts (default ${numberText(DEFAULT_MAX_ATTEMPTS)})
+  --t3-home DIR      T3 Code data directory (default $T3CODE_HOME or ~/.t3)
+  --state DIR        state directory (default ${defaultStateDirectory(host.env)})
+  --no-stdin         do not read StopFailure JSON from stdin
+  --json             print JSON output
+`;
 
-function parsePositiveInt(raw: string, flag: string): number {
-  const n = parseIntText(raw);
-  if (n === null || n <= 0) {
-    throw new UsageError(`error: argument ${flag}: invalid positive integer: ${stringRepr(raw)}`);
-  }
-  return n;
-}
+const DRAIN_USAGE = (prog: string) =>
+  `usage: ${prog} [-h] [--state DIR] [--t3-home DIR] [--t3-cli PATH] [--max-per-drain N] [--stagger SECONDS] [--max-attempts N] [--auth-notify CMD] [--no-scan-t3] [--scan-since TIME] [--skip-pace-check] [--dry-run] [--watch] [--interval SECONDS] [--json]\n`;
 
-function parseNonNegativeFloat(raw: string, flag: string): number {
-  const n = parseFloatText(raw);
-  if (n === null || !Number.isFinite(n) || n < 0) {
-    throw new UsageError(`error: argument ${flag}: invalid non-negative number: ${stringRepr(raw)}`);
-  }
-  return n;
+const DRAIN_HELP = (prog: string, host: Host) =>
+  `${DRAIN_USAGE(prog)}
+Drain the local resume queue after resets and backoffs pass, paced across threads.
+Also scans T3 Code's read-only SQLite state for newly failed runs across Claude,
+Codex, and Antigravity threads.
+
+options:
+  -h, --help          show this help message and exit
+  --state DIR         state directory (default ${defaultStateDirectory(host.env)})
+  --t3-home DIR       T3 Code data directory (default $T3CODE_HOME or ~/.t3)
+  --t3-cli PATH       t3 executable (default $T3CODE_CLI_PATH, PATH, or ~/.t3/bin/t3)
+  --max-per-drain N   global cap on resumes sent per drain (default ${numberText(DEFAULT_MAX_PER_DRAIN)})
+  --stagger SECONDS   minimum global delay between resume sends (default ${numberText(DEFAULT_STAGGER_S)})
+  --max-attempts N    maximum retry attempts per entry (default ${numberText(DEFAULT_MAX_ATTEMPTS)})
+  --auth-notify CMD   command run with the 0600 pending-auth file path on OAuth expiry
+  --no-scan-t3        skip scanning T3 SQLite for failed runs
+  --scan-since TIME   lookback duration (2h, 30m), ISO timestamp/date, or unix epoch
+  --skip-pace-check   skip live agent-pace window/pool reads
+  --dry-run           evaluate and preview without mutating queue or sending prompts
+  --watch             keep draining every --interval seconds
+  --interval SECONDS  poll interval for --watch (default ${numberText(DEFAULT_INTERVAL_S)})
+  --json              print JSON output
+`;
+
+const STATUS_USAGE = (prog: string) => `usage: ${prog} [-h] [--state DIR] [--json]\n`;
+const STATUS_HELP = (prog: string, host: Host) =>
+  `${STATUS_USAGE(prog)}
+Show queued threads, pending OAuth expiries (without printing sign-in URLs),
+and resume state.
+
+options:
+  -h, --help   show this help message and exit
+  --state DIR  state directory (default ${defaultStateDirectory(host.env)})
+  --json       print JSON output
+`;
+
+const CLEAR_USAGE = (prog: string) => `usage: ${prog} [-h] [--thread ID] [--all] [--state DIR] [--json]\n`;
+const CLEAR_HELP = (prog: string, host: Host) =>
+  `${CLEAR_USAGE(prog)}
+Remove one thread or all entries from the resume queue and clean up pending auth state.
+
+options:
+  -h, --help   show this help message and exit
+  --thread ID  remove this thread id from the queue
+  --all        clear the entire queue and all pending auth files
+  --state DIR  state directory (default ${defaultStateDirectory(host.env)})
+  --json       print JSON output
+`;
+
+function usageFail(prog: string, usage: string, message: string, host: Host): number {
+  host.stderr(`${usage}${prog}: error: ${message}\n`);
+  return 2;
 }
 
 function readHookStdin(host: Host, noStdin: boolean): Record<string, unknown> {
@@ -692,33 +740,46 @@ function readHookStdin(host: Host, noStdin: boolean): Record<string, unknown> {
   }
 }
 
+const CATEGORY_RANK: Readonly<Record<ResumeCategory, number>> = {
+  oauth_expired: 5,
+  client_version: 4,
+  rate_limit: 3,
+  network: 2,
+  max_output_tokens: 1,
+  non_retryable: 0,
+};
+
 function upsertEntry(
   queue: ResumeEntry[],
   candidate: ResumeEntry,
   state: ResumeState,
 ): { action: "enqueued" | "updated" | "exhausted"; entry: ResumeEntry | null } {
-  const existingIdx = queue.findIndex((e) => e.threadId !== null && e.threadId === candidate.threadId);
+  const existingIdx = queue.findIndex((e) => e.threadId === candidate.threadId);
   if (existingIdx >= 0) {
     const existing = queue[existingIdx] as ResumeEntry;
+    const keepExistingCat = CATEGORY_RANK[existing.category] > CATEGORY_RANK[candidate.category];
+    const category = keepExistingCat ? existing.category : candidate.category;
     const resetAt = candidate.resetAt ?? existing.resetAt;
     const resetKind = candidate.resetAt !== null ? candidate.resetKind : existing.resetKind;
+    const status =
+      existing.status === "awaiting_auth" || category === "oauth_expired" ? "awaiting_auth" : "queued";
     const updated: ResumeEntry = {
       ...existing,
-      error: candidate.error,
-      category: candidate.category,
+      error: keepExistingCat ? existing.error : candidate.error,
+      category,
       details: candidate.details ?? existing.details,
       resetAt,
       resetKind,
-      readyAt: Math.max(candidate.readyAt, resetAt !== null ? resetAt + RESET_BUFFER_S : 0),
+      readyAt: Math.max(existing.readyAt, candidate.readyAt, resetAt !== null ? resetAt + RESET_BUFFER_S : 0),
       failedAt: Math.max(existing.failedAt, candidate.failedAt),
-      status: candidate.category === "oauth_expired" ? "awaiting_auth" : "queued",
+      status,
       runId: candidate.runId ?? existing.runId,
     };
     queue[existingIdx] = updated;
     return { action: "updated", entry: updated };
   }
-  // Carry forward consecutive backoff attempts if this thread recently failed after an auto-resume.
-  const prior = candidate.threadId ? state.threadBackoff[candidate.threadId] : undefined;
+
+  const prior = state.threadBackoff[candidate.threadId];
   const usesBackoff =
     candidate.category === "network" ||
     candidate.category === "client_version" ||
@@ -730,132 +791,137 @@ function upsertEntry(
     }
     const base =
       candidate.category === "rate_limit" ? 60 : candidate.category === "max_output_tokens" ? 15 : 30;
-    const delay = backoffSeconds(prior.attempts + 1, base);
     candidate.attempts = prior.attempts;
-    candidate.readyAt = Math.max(candidate.readyAt, candidate.failedAt + delay);
+    candidate.readyAt = Math.max(
+      candidate.readyAt,
+      candidate.failedAt + backoffSeconds(prior.attempts + 1, base),
+    );
   }
   queue.push(candidate);
   return { action: "enqueued", entry: candidate };
 }
 
-async function runEnqueue(argv: readonly string[], prog: string, host: Host): Promise<number> {
-  let stateDir = defaultStateDirectory(host.env);
-  let t3HomeFlag: string | null = null;
-  let threadFlag: string | null = null;
-  let providerFlag: string | null = null;
-  let errorFlag: string | null = null;
-  let detailsFlag: string | null = null;
-  let messageFlag: string | null = null;
-  let resetAtFlag: string | null = null;
-  let sessionFlag: string | null = null;
-  let cwdFlag: string | null = null;
-  let runIdFlag: string | null = null;
-  let maxAttempts = DEFAULT_MAX_ATTEMPTS;
-  let noStdin = false;
-  let jsonOut = false;
+async function recordFailedAttempt(
+  stateDir: string,
+  entryId: string,
+  threadId: string,
+  provider: string,
+  reason: string,
+  baseBackoffS: number,
+  now: number,
+  options: { readonly recordUpdateCooldown?: boolean } = {},
+): Promise<{ readonly outcome: "exhausted" | "deferred"; readonly readyAt: number }> {
+  return withResumeLock(stateDir, () => {
+    const q = readQueue(stateDir);
+    const st = readState(stateDir);
+    if (options.recordUpdateCooldown) {
+      st.lastUpdateAt = now;
+    }
+    const idx = q.findIndex((e) => e.id === entryId);
+    if (idx < 0) {
+      writeState(stateDir, st, now);
+      return { outcome: "deferred" as const, readyAt: now + baseBackoffS };
+    }
+    const target = q[idx] as ResumeEntry;
+    target.sendingAt = null;
+    target.attempts += 1;
+    if (target.attempts >= target.maxAttempts) {
+      q.splice(idx, 1);
+      writeQueue(stateDir, q);
+      writeState(stateDir, st, now);
+      appendHistory(stateDir, {
+        time: isoUtc(now),
+        action: "exhausted",
+        threadId,
+        provider,
+        reason,
+      });
+      return { outcome: "exhausted" as const, readyAt: now };
+    }
+    target.readyAt = now + backoffSeconds(target.attempts, baseBackoffS);
+    writeQueue(stateDir, q);
+    writeState(stateDir, st, now);
+    return { outcome: "deferred" as const, readyAt: target.readyAt };
+  });
+}
 
-  for (let i = 0; i < argv.length; ) {
-    const arg = argv[i] ?? "";
-    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (name === "-h" || name === "--help") {
-      host.stdout(enqueueHelp(prog));
-      return 0;
-    }
-    if (name === "--no-stdin") {
-      noStdin = true;
-      i++;
-      continue;
-    }
-    if (name === "--json") {
-      jsonOut = true;
-      i++;
-      continue;
-    }
-    const { value, next } = takeFlagValue(argv, i, name);
-    switch (name) {
-      case "--state":
-        stateDir = value;
-        break;
-      case "--t3-home":
-        t3HomeFlag = value;
-        break;
-      case "--thread":
-        threadFlag = value;
-        break;
-      case "--provider":
-        providerFlag = value;
-        break;
-      case "--error":
-        errorFlag = value;
-        break;
-      case "--details":
-        detailsFlag = value;
-        break;
-      case "--message":
-        messageFlag = value;
-        break;
-      case "--reset-at":
-        resetAtFlag = value;
-        break;
-      case "--session":
-        sessionFlag = value;
-        break;
-      case "--cwd":
-        cwdFlag = value;
-        break;
-      case "--run-id":
-        runIdFlag = value;
-        break;
-      case "--max-attempts":
-        maxAttempts = parsePositiveInt(value, "--max-attempts");
-        break;
-      default:
-        throw new UsageError(`error: unrecognized arguments: ${arg}`);
-    }
-    i = next;
+const ENQUEUE_DEFS: readonly OptionDef[] = [
+  { flag: "--thread", kind: "value" },
+  { flag: "--provider", kind: "value" },
+  { flag: "--error", kind: "value" },
+  { flag: "--details", kind: "value" },
+  { flag: "--message", kind: "value" },
+  { flag: "--reset-at", kind: "value" },
+  { flag: "--session", kind: "value" },
+  { flag: "--run-id", kind: "value" },
+  { flag: "--max-attempts", kind: "value" },
+  { flag: "--t3-home", kind: "value" },
+  { flag: "--state", kind: "value" },
+  { flag: "--no-stdin", kind: "bool" },
+  { flag: "--json", kind: "bool" },
+];
+
+async function runEnqueue(argv: readonly string[], prog: string, host: Host): Promise<number> {
+  const parsed = parseFlags(argv, ENQUEUE_DEFS);
+  if (parsed.kind === "help") {
+    host.stdout(ENQUEUE_HELP(prog, host));
+    return 0;
+  }
+  if (parsed.kind === "error") {
+    return usageFail(prog, ENQUEUE_USAGE(prog), parsed.message, host);
+  }
+  const f = parsed.flags;
+  const stateDir = strFlag(f, "--state") ?? defaultStateDirectory(host.env);
+  const maxAttemptsRaw = strFlag(f, "--max-attempts");
+  const maxAttempts = maxAttemptsRaw === null ? DEFAULT_MAX_ATTEMPTS : parseIntText(maxAttemptsRaw);
+  if (maxAttempts === null || maxAttempts <= 0) {
+    return usageFail(
+      prog,
+      ENQUEUE_USAGE(prog),
+      `argument --max-attempts: invalid positive integer: ${stringRepr(maxAttemptsRaw ?? "")}`,
+      host,
+    );
   }
 
-  const stdinData = readHookStdin(host, noStdin);
   const now = host.now();
-  const t3Home = t3HomeDirectory(host.env, t3HomeFlag);
+  const resetAtRaw = strFlag(f, "--reset-at");
+  const explicitReset =
+    resetAtRaw !== null ? parseResetTime(resetAtRaw, now, host.timeZone, { allowBareEpoch: true }) : null;
+  if (resetAtRaw !== null && explicitReset === null) {
+    return usageFail(
+      prog,
+      ENQUEUE_USAGE(prog),
+      `argument --reset-at: invalid reset time: ${stringRepr(resetAtRaw)}`,
+      host,
+    );
+  }
 
-  const sessionId = sessionFlag ?? (typeof stdinData.session_id === "string" ? stdinData.session_id : null);
-  const cwd = cwdFlag ?? (typeof stdinData.cwd === "string" ? stdinData.cwd : null);
-  const errorName = errorFlag ?? (typeof stdinData.error === "string" ? stdinData.error : "unknown");
+  const stdinData = readHookStdin(host, boolFlag(f, "--no-stdin"));
+  const t3Home = t3HomeDirectory(host.env, strFlag(f, "--t3-home"));
+  const sessionId =
+    strFlag(f, "--session") ?? (typeof stdinData.session_id === "string" ? stdinData.session_id : null);
+  const errorName =
+    strFlag(f, "--error") ?? (typeof stdinData.error === "string" ? stdinData.error : "unknown");
   const details =
-    detailsFlag ?? (typeof stdinData.error_details === "string" ? stdinData.error_details : null);
+    strFlag(f, "--details") ?? (typeof stdinData.error_details === "string" ? stdinData.error_details : null);
   const lastMessage =
-    messageFlag ??
+    strFlag(f, "--message") ??
     (typeof stdinData.last_assistant_message === "string" ? stdinData.last_assistant_message : null);
-  const provider = normalizeProvider(providerFlag ?? "claude");
+  const provider = normalizeProvider(strFlag(f, "--provider") ?? "claude");
 
-  let threadId = threadFlag ?? (host.env.T3CODE_THREAD_ID?.trim() || null);
+  let threadId = strFlag(f, "--thread") ?? (host.env.T3CODE_THREAD_ID?.trim() || null);
   if (threadId === null && sessionId !== null) {
     threadId = lookupThreadBySessionId(t3Home, sessionId);
   }
 
-  const category = classifyFailure({ error: errorName, details, message: lastMessage });
-  const explicitReset = resetAtFlag
-    ? parseResetTime(resetAtFlag, now, host.timeZone, { allowBareEpoch: true })
-    : null;
+  // Classify strictly from structured error + details (never assistant prose).
+  const category = classifyFailure({ error: errorName, details });
   const parsedReset =
     explicitReset ??
     parseResetTime(details, now, host.timeZone) ??
     parseResetTime(lastMessage, now, host.timeZone);
 
-  const initialDelay =
-    category === "rate_limit"
-      ? parsedReset !== null
-        ? Math.max(0, parsedReset.resetAt + RESET_BUFFER_S - now)
-        : 60
-      : category === "network"
-        ? backoffSeconds(1, 30)
-        : category === "max_output_tokens"
-          ? 15
-          : 0;
-
-  mkdirSync(stateDir, { recursive: true });
-  const outcome = await withLock(join(stateDir, ".resume.lock"), () => {
+  const outcome = await withResumeLock(stateDir, () => {
     if (threadId === null) {
       appendHistory(stateDir, {
         time: isoUtc(now),
@@ -866,13 +932,8 @@ async function runEnqueue(argv: readonly string[], prog: string, host: Host): Pr
         category,
         sessionId,
       });
-      return {
-        action: "unresumable" as const,
-        reason: "no_t3_thread_desktop_or_cli_gap",
-        entry: null,
-      };
+      return { action: "unresumable" as const, reason: "no_t3_thread_desktop_or_cli_gap", entry: null };
     }
-
     if (category === "non_retryable") {
       appendHistory(stateDir, {
         time: isoUtc(now),
@@ -883,36 +944,24 @@ async function runEnqueue(argv: readonly string[], prog: string, host: Host): Pr
         error: errorName,
         category,
       });
-      return {
-        action: "skipped" as const,
-        reason: "non_retryable",
-        entry: null,
-      };
+      return { action: "skipped" as const, reason: "non_retryable", entry: null };
     }
-
     const queue = readQueue(stateDir);
     const state = readState(stateDir);
-    const candidate: ResumeEntry = {
-      id: randomUUID().slice(0, 8),
+    const candidate = newEntry({
       threadId,
       provider,
-      surface: "t3",
       error: errorName,
       category,
       details,
       resetAt: parsedReset?.resetAt ?? null,
       resetKind: parsedReset?.kind ?? null,
-      readyAt: now + initialDelay,
       failedAt: now,
       enqueuedAt: now,
-      attempts: 0,
-      maxAttempts: category === "max_output_tokens" ? Math.min(maxAttempts, 2) : maxAttempts,
-      status: category === "oauth_expired" ? "awaiting_auth" : "queued",
-      runId: runIdFlag,
+      maxAttempts,
+      runId: strFlag(f, "--run-id"),
       sessionId,
-      cwd,
-      lastError: null,
-    };
+    });
     const res = upsertEntry(queue, candidate, state);
     if (res.action === "exhausted") {
       appendHistory(stateDir, {
@@ -930,7 +979,7 @@ async function runEnqueue(argv: readonly string[], prog: string, host: Host): Pr
     return { action: res.action, reason: null, entry: res.entry };
   });
 
-  if (jsonOut) {
+  if (boolFlag(f, "--json")) {
     host.stdout(
       `${dumps({
         action: outcome.action,
@@ -985,31 +1034,28 @@ async function drainOnce(
   },
   host: Host,
 ): Promise<DrainReport> {
-  mkdirSync(opts.stateDir, { recursive: true });
-
-  // Phase 1: Under lock, scan T3 SQLite for newly failed runs and inspect queue state.
-  let queue: ResumeEntry[] = [];
-  let state: ResumeState = emptyState();
+  // Phase 1 (brief lock): scan local read-only T3 SQLite and snapshot queue + state.
+  let snapshotQueue: ResumeEntry[] = [];
+  let snapshotState: ResumeState = emptyState();
   let scanned = 0;
 
-  await withLock(join(opts.stateDir, ".resume.lock"), () => {
+  await withResumeLock(opts.stateDir, () => {
     const now = host.now();
-    queue = readQueue(opts.stateDir);
-    state = readState(opts.stateDir);
+    snapshotQueue = readQueue(opts.stateDir);
+    snapshotState = readState(opts.stateDir);
 
     if (opts.scanT3) {
-      if (state.lastScanAt === null && opts.scanSince === null) {
-        // Initialize watermark on first run so historical failed threads are not woken up.
-        state.lastScanAt = now;
+      if (snapshotState.lastScanAt === null && opts.scanSince === null) {
+        snapshotState.lastScanAt = now;
       } else {
-        const since = opts.scanSince ?? state.lastScanAt ?? now;
-        const failures = scanFailedT3Runs(opts.t3Home, since);
+        const since = opts.scanSince ?? snapshotState.lastScanAt ?? now;
+        const failures = scanFailedT3Runs(opts.t3Home, since, host);
         let maxCompleted = since;
         for (const f of failures) {
           if (f.completedAt > maxCompleted) {
             maxCompleted = f.completedAt;
           }
-          if (state.handledRuns[f.runId] !== undefined) {
+          if (snapshotState.handledRuns[f.runId] !== undefined) {
             continue;
           }
           const category = classifyFailure({
@@ -1019,47 +1065,30 @@ async function drainOnce(
             failureClass: f.failureClass,
           });
           if (category === "non_retryable") {
-            state.handledRuns[f.runId] = now;
+            snapshotState.handledRuns[f.runId] = now;
             continue;
           }
           const parsedReset =
             f.resetAt !== null
               ? { resetAt: f.resetAt, kind: "iso" as const }
               : parseResetTime(f.message, f.completedAt, host.timeZone);
-          const initialDelay =
-            category === "rate_limit"
-              ? parsedReset !== null
-                ? Math.max(0, parsedReset.resetAt + RESET_BUFFER_S - f.completedAt)
-                : 60
-              : category === "network"
-                ? backoffSeconds(1, 30)
-                : category === "max_output_tokens"
-                  ? 15
-                  : 0;
-          const candidate: ResumeEntry = {
-            id: randomUUID().slice(0, 8),
+          const candidate = newEntry({
             threadId: f.threadId,
             provider: f.provider,
-            surface: "t3",
             error: f.code ?? f.failureClass ?? "failed",
             category,
             details: f.message,
             resetAt: parsedReset?.resetAt ?? null,
             resetKind: parsedReset?.kind ?? null,
-            readyAt: f.completedAt + initialDelay,
             failedAt: f.completedAt,
             enqueuedAt: now,
-            attempts: 0,
-            maxAttempts: category === "max_output_tokens" ? Math.min(opts.maxAttempts, 2) : opts.maxAttempts,
-            status: category === "oauth_expired" ? "awaiting_auth" : "queued",
+            maxAttempts: opts.maxAttempts,
             runId: f.runId,
             sessionId: null,
-            cwd: null,
-            lastError: null,
-          };
-          const res = upsertEntry(queue, candidate, state);
+          });
+          const res = upsertEntry(snapshotQueue, candidate, snapshotState);
           if (res.action === "exhausted") {
-            state.handledRuns[f.runId] = now;
+            snapshotState.handledRuns[f.runId] = now;
             if (!opts.dryRun) {
               appendHistory(opts.stateDir, {
                 time: isoUtc(now),
@@ -1074,17 +1103,17 @@ async function drainOnce(
             scanned++;
           }
         }
-        state.lastScanAt = Math.max(state.lastScanAt ?? 0, maxCompleted);
+        snapshotState.lastScanAt = Math.max(snapshotState.lastScanAt ?? 0, maxCompleted);
       }
       if (!opts.dryRun) {
-        writeQueue(opts.stateDir, queue);
-        writeState(opts.stateDir, state, now);
+        writeQueue(opts.stateDir, snapshotQueue);
+        writeState(opts.stateDir, snapshotState, now);
       }
     }
   });
 
-  // Phase 2: Read provider pacing / auth state outside the resume lock (readSource has its own lock).
-  const providersNeeded = new Set(queue.map((e) => e.provider));
+  // Phase 2 (unlocked): read provider pacing / credential state once per provider present.
+  const providersNeeded = new Set(snapshotQueue.map((e) => e.provider));
   const paceByProvider = new Map<string, ProviderPaceState>();
   for (const provider of providersNeeded) {
     paceByProvider.set(
@@ -1100,70 +1129,73 @@ async function drainOnce(
   const exhausted: { threadId: string; reason: string }[] = [];
   let updatedClaude = false;
 
-  // Phase 3: Evaluate entries, handle OAuth expiry, run claude update when needed, and send paced resumes.
-  const sentCountByProvider = new Map<string, number>();
+  // Phase 3a (unlocked): fast local SQLite inspection to prune archived / user-posted entries
+  // without holding .resume.lock and without spawning `t3 thread show` for far-future entries.
+  const sqliteSkips = new Map<string, string>();
+  for (const entry of snapshotQueue) {
+    const dbCheck = inspectViaSqlite(opts.t3Home, entry.threadId, entry.failedAt, entry.runId);
+    if (dbCheck !== null && dbCheck.action === "skip") {
+      sqliteSkips.set(entry.id, dbCheck.reason);
+    }
+  }
 
-  // First handle OAuth recovery & notifications under lock, and filter skipped entries.
-  const readyCandidates: ResumeEntry[] = [];
+  // Phase 3b (brief lock): apply SQLite skips, handle OAuth promotion/recording, and prepare
+  // pending-auth notifications to fire outside the lock.
+  const notificationsToRun: { provider: string; filePath: string; threadCount: number }[] = [];
+  let candidates: ResumeEntry[] = [];
 
-  await withLock(join(opts.stateDir, ".resume.lock"), () => {
+  const applyPhase3 = () => {
     const now = host.now();
-    queue = readQueue(opts.stateDir);
-    state = readState(opts.stateDir);
+    // In dry-run, keep the in-memory queue (including scanned entries) instead of re-reading disk.
+    const queue = opts.dryRun ? snapshotQueue.map((e) => ({ ...e })) : readQueue(opts.stateDir);
+    const state = opts.dryRun ? snapshotState : readState(opts.stateDir);
 
-    // Promote awaiting_auth entries only when a fresh provider reading strictly after the failure succeeds.
+    // Track providers that failed auth on this drain.
     for (const [provider, pace] of paceByProvider) {
-      if (!pace.authFailed && pace.observedAt !== null && (provider === "claude" || provider === "codex")) {
-        let promotedAny = false;
-        let stillAwaiting = false;
-        for (const e of queue) {
-          if (e.provider === provider && e.status === "awaiting_auth") {
-            if (pace.observedAt > e.failedAt + 5) {
-              e.status = "queued";
-              e.readyAt = now;
-              promotedAny = true;
-            } else {
-              stillAwaiting = true;
-            }
-          }
-        }
-        if (promotedAny && !stillAwaiting && !opts.dryRun) {
-          clearPendingAuth(opts.stateDir, provider);
+      if (pace.authFailed) {
+        const existing = readPendingAuth(opts.stateDir, provider);
+        if (existing && !existing.authFailedObserved && !opts.dryRun) {
+          existing.authFailedObserved = true;
+          writePendingAuth(opts.stateDir, existing);
         }
       }
     }
 
-    // Group OAuth-expired entries per provider so we notify once per provider, never in chat.
-    const authThreadsByProvider = new Map<string, { threads: string[]; signInUrl: string | null }>();
-    const kept: ResumeEntry[] = [];
-
-    for (const entry of queue) {
-      if (entry.threadId === null) {
-        skipped.push({ threadId: "(non-t3)", reason: "no_t3_thread_desktop_or_cli_gap" });
-        if (!opts.dryRun) {
-          appendHistory(opts.stateDir, {
-            time: isoUtc(now),
-            action: "unresumable",
-            reason: "no_t3_thread_desktop_or_cli_gap",
-            provider: entry.provider,
-            error: entry.error,
-          });
-        }
+    // Promote awaiting_auth entries when credentials recover (or fallback timer for probe-less providers).
+    for (const e of queue) {
+      if (e.status !== "awaiting_auth") {
         continue;
       }
+      const pace = paceByProvider.get(e.provider);
+      if (pace?.authFailed) {
+        continue;
+      }
+      const pending = readPendingAuth(opts.stateDir, e.provider);
+      if (pace?.hasCredentialProbe) {
+        const freshAfterFail = pace.observedAt !== null && pace.observedAt > e.failedAt + 5;
+        const confirmedRecovery =
+          pending?.authFailedObserved === true || now - e.failedAt >= AUTH_UNOBSERVED_WAIT_S;
+        if (freshAfterFail && confirmedRecovery) {
+          e.status = "queued";
+          e.readyAt = now;
+        }
+      } else if (now - e.failedAt >= AUTH_RETRY_FALLBACK_S) {
+        e.status = "queued";
+        e.readyAt = now;
+      }
+    }
 
-      // Check T3 thread state: skip if archived/deleted, running, already resumed, or user posted.
-      const inspection = inspectT3ThreadState(
-        opts.t3Home,
-        opts.explicitT3Home,
-        entry.threadId,
-        entry.failedAt,
-        entry.runId,
-        opts.t3Cli,
-        host,
-      );
-      if (inspection.action === "skip") {
-        skipped.push({ threadId: entry.threadId, reason: inspection.reason });
+    const authBuckets = new Map<
+      string,
+      { threads: string[]; signInUrl: string | null; authFailed: boolean }
+    >();
+    const kept: ResumeEntry[] = [];
+    const nextCandidates: ResumeEntry[] = [];
+
+    for (const entry of queue) {
+      const skipReason = sqliteSkips.get(entry.id);
+      if (skipReason !== undefined) {
+        skipped.push({ threadId: entry.threadId, reason: skipReason });
         if (entry.runId) {
           state.handledRuns[entry.runId] = now;
         }
@@ -1171,7 +1203,7 @@ async function drainOnce(
           appendHistory(opts.stateDir, {
             time: isoUtc(now),
             action: "skipped",
-            reason: inspection.reason,
+            reason: skipReason,
             threadId: entry.threadId,
             provider: entry.provider,
             category: entry.category,
@@ -1183,13 +1215,17 @@ async function drainOnce(
       const pace = paceByProvider.get(entry.provider);
       if (entry.status === "awaiting_auth" || pace?.authFailed) {
         entry.status = "awaiting_auth";
-        const bucket = authThreadsByProvider.get(entry.provider) ?? { threads: [], signInUrl: null };
+        const bucket = authBuckets.get(entry.provider) ?? {
+          threads: [],
+          signInUrl: null,
+          authFailed: pace?.authFailed === true,
+        };
         bucket.threads.push(entry.threadId);
         const foundUrl = extractSignInUrl(entry.details) ?? pace?.signInUrl ?? null;
         if (foundUrl !== null && bucket.signInUrl === null) {
           bucket.signInUrl = foundUrl;
         }
-        authThreadsByProvider.set(entry.provider, bucket);
+        authBuckets.set(entry.provider, bucket);
         kept.push(entry);
         deferred.push({
           threadId: entry.threadId,
@@ -1200,10 +1236,11 @@ async function drainOnce(
       }
 
       kept.push(entry);
-      readyCandidates.push(entry);
+      nextCandidates.push(entry);
     }
 
-    for (const [provider, bucket] of authThreadsByProvider) {
+    // Write/update pending-auth files for active auth expiries and clear stale ones.
+    for (const [provider, bucket] of authBuckets) {
       const existing = readPendingAuth(opts.stateDir, provider);
       const mergedThreads = [...new Set([...(existing?.threadIds ?? []), ...bucket.threads])];
       const record: PendingAuthRecord = {
@@ -1212,55 +1249,72 @@ async function drainOnce(
         signInUrl: bucket.signInUrl ?? existing?.signInUrl ?? null,
         detectedAt: existing?.detectedAt ?? now,
         notifiedAt: existing?.notifiedAt ?? null,
+        authFailedObserved: (existing?.authFailedObserved ?? false) || bucket.authFailed,
       };
       if (!opts.dryRun) {
         const filePath = writePendingAuth(opts.stateDir, record);
         if (record.notifiedAt === null && opts.authNotify !== null) {
-          const notifyRes = runAuthNotify(opts.authNotify, filePath, host);
-          if (notifyRes.ok) {
-            record.notifiedAt = now;
-            writePendingAuth(opts.stateDir, record);
-            authNotified.push(provider);
-            appendHistory(opts.stateDir, {
-              time: isoUtc(now),
-              action: "auth_notified",
-              provider,
-              threadCount: mergedThreads.length,
-            });
-          } else {
-            host.stderr(
-              `agent-pace resume: auth-notify failed for ${provider}: ${notifyRes.detail ?? "error"}\n`,
-            );
-          }
+          notificationsToRun.push({ provider, filePath, threadCount: mergedThreads.length });
         }
       }
     }
 
     if (!opts.dryRun) {
+      for (const existingAuth of listPendingAuth(opts.stateDir)) {
+        const stillAwaiting = authBuckets.has(existingAuth.provider);
+        const pace = paceByProvider.get(existingAuth.provider);
+        if (!stillAwaiting && !pace?.authFailed) {
+          clearPendingAuth(opts.stateDir, existingAuth.provider);
+        }
+      }
       writeQueue(opts.stateDir, kept);
       writeState(opts.stateDir, state, now);
     }
-  });
+    candidates = nextCandidates;
+    snapshotState = state;
+  };
 
-  // Sort ready candidates FIFO by readyAt then failedAt.
-  readyCandidates.sort((a, b) => a.readyAt - b.readyAt || a.failedAt - b.failedAt);
+  if (opts.dryRun) {
+    applyPhase3();
+  } else {
+    await withResumeLock(opts.stateDir, applyPhase3);
+  }
 
-  // Process candidates one at a time, releasing lock during stagger sleeps.
-  for (const candidate of readyCandidates) {
-    if (candidate.threadId === null) {
-      continue;
+  // Run --auth-notify commands outside .resume.lock so enqueue hooks never block on them.
+  for (const n of notificationsToRun) {
+    const notifyRes = runAuthNotify(opts.authNotify as string, n.filePath, host);
+    if (notifyRes.ok) {
+      const nowNotified = host.now();
+      await withResumeLock(opts.stateDir, () => {
+        const rec = readPendingAuth(opts.stateDir, n.provider);
+        if (rec !== null) {
+          rec.notifiedAt = nowNotified;
+          writePendingAuth(opts.stateDir, rec);
+        }
+      });
+      authNotified.push(n.provider);
+      appendHistory(opts.stateDir, {
+        time: isoUtc(nowNotified),
+        action: "auth_notified",
+        provider: n.provider,
+        threadCount: n.threadCount,
+      });
+    } else {
+      host.stderr(
+        `agent-pace resume: auth-notify failed for ${n.provider}: ${notifyRes.detail ?? "error"}\n`,
+      );
     }
-    const pace = paceByProvider.get(candidate.provider) ?? {
-      atLimit: false,
-      poolReadyAt: null,
-      allowedBatch: opts.maxPerDrain,
-      authFailed: false,
-      authDetail: null,
-      signInUrl: null,
-      observedAt: null,
-    };
+  }
 
+  // Phase 4: Sort ready candidates FIFO and send with global + per-provider pacing and claim locks.
+  candidates.sort((a, b) => a.readyAt - b.readyAt || a.failedAt - b.failedAt);
+  let totalSent = 0;
+  const sentCountByProvider = new Map<string, number>();
+
+  for (const candidate of candidates) {
+    const pace = paceByProvider.get(candidate.provider) ?? openPace(opts.maxPerDrain);
     const nowBefore = host.now();
+
     const effectiveReadyAt = Math.max(
       candidate.readyAt,
       candidate.resetAt !== null ? candidate.resetAt + RESET_BUFFER_S : 0,
@@ -1280,8 +1334,8 @@ async function drainOnce(
       continue;
     }
 
-    const alreadySentForProvider = sentCountByProvider.get(candidate.provider) ?? 0;
-    if (alreadySentForProvider >= pace.allowedBatch) {
+    const providerSent = sentCountByProvider.get(candidate.provider) ?? 0;
+    if (totalSent >= opts.maxPerDrain || providerSent >= pace.allowedBatch) {
       deferred.push({
         threadId: candidate.threadId,
         reason: pace.allowedBatch === 0 ? "no_lane_headroom" : "paced_batch_limit",
@@ -1290,17 +1344,17 @@ async function drainOnce(
       continue;
     }
 
-    // Enforce inter-send stagger across both earlier drains and earlier items in this drain.
-    const lastSent = state.lastSentAt[candidate.provider];
-    if (opts.staggerS > 0 && lastSent !== undefined && nowBefore - lastSent < opts.staggerS) {
-      const waitS = opts.staggerS - (nowBefore - lastSent);
-      if (alreadySentForProvider > 0 && !opts.dryRun) {
+    // Global stagger across earlier drains and earlier items in this drain.
+    const lastSentGlobal = snapshotState.lastSentAtGlobal;
+    if (opts.staggerS > 0 && lastSentGlobal !== null && nowBefore - lastSentGlobal < opts.staggerS) {
+      const waitS = opts.staggerS - (nowBefore - lastSentGlobal);
+      if (totalSent > 0 && !opts.dryRun) {
         await host.sleep(waitS);
       } else {
         deferred.push({
           threadId: candidate.threadId,
           reason: "paced_stagger",
-          readyAt: isoUtc(lastSent + opts.staggerS),
+          readyAt: isoUtc(lastSentGlobal + opts.staggerS),
         });
         continue;
       }
@@ -1312,61 +1366,11 @@ async function drainOnce(
         provider: candidate.provider,
         category: candidate.category,
       });
-      sentCountByProvider.set(candidate.provider, alreadySentForProvider + 1);
-      state.lastSentAt[candidate.provider] = host.now();
+      totalSent += 1;
+      sentCountByProvider.set(candidate.provider, providerSent + 1);
+      snapshotState.lastSentAtGlobal = host.now();
+      snapshotState.lastSentAt[candidate.provider] = snapshotState.lastSentAtGlobal;
       continue;
-    }
-
-    // Client-version error: run `claude update` before resuming.
-    if (candidate.category === "client_version" && candidate.provider === "claude") {
-      const nowForUpdate = host.now();
-      if (state.lastUpdateAt === null || nowForUpdate - state.lastUpdateAt >= UPDATE_COOLDOWN_S) {
-        const updateRes = runClaudeUpdate(host);
-        if (!updateRes.ok) {
-          await withLock(join(opts.stateDir, ".resume.lock"), () => {
-            const q = readQueue(opts.stateDir);
-            const st = readState(opts.stateDir);
-            const idx = q.findIndex((e) => e.id === candidate.id);
-            if (idx >= 0) {
-              const target = q[idx] as ResumeEntry;
-              target.attempts += 1;
-              target.lastError = updateRes.detail;
-              if (target.attempts >= target.maxAttempts) {
-                q.splice(idx, 1);
-                exhausted.push({
-                  threadId: candidate.threadId as string,
-                  reason: updateRes.detail ?? "update failed",
-                });
-                appendHistory(opts.stateDir, {
-                  time: isoUtc(nowForUpdate),
-                  action: "exhausted",
-                  threadId: candidate.threadId,
-                  provider: candidate.provider,
-                  reason: updateRes.detail ?? "claude update failed",
-                });
-              } else {
-                target.readyAt = nowForUpdate + backoffSeconds(target.attempts, 60);
-                deferred.push({
-                  threadId: candidate.threadId as string,
-                  reason: "claude_update_failed",
-                  readyAt: isoUtc(target.readyAt),
-                });
-              }
-              writeQueue(opts.stateDir, q);
-              writeState(opts.stateDir, st, nowForUpdate);
-            }
-          });
-          continue;
-        }
-        updatedClaude = true;
-        state.lastUpdateAt = nowForUpdate;
-        appendHistory(opts.stateDir, {
-          time: isoUtc(nowForUpdate),
-          action: "update_ran",
-          provider: "claude",
-          threadId: candidate.threadId,
-        });
-      }
     }
 
     if (opts.t3Cli === null) {
@@ -1378,7 +1382,31 @@ async function drainOnce(
       continue;
     }
 
-    // Re-verify right before send (in case user posted during stagger sleep).
+    // Claim entry under brief lock before inspecting/updating/sending so concurrent drains never double-send.
+    const claimed = await withResumeLock(opts.stateDir, () => {
+      const nowClaim = host.now();
+      const q = readQueue(opts.stateDir);
+      const target = q.find((e) => e.id === candidate.id);
+      if (!target) {
+        return false;
+      }
+      if (target.sendingAt !== null && nowClaim - target.sendingAt < CLAIM_TTL_S) {
+        return false;
+      }
+      target.sendingAt = nowClaim;
+      writeQueue(opts.stateDir, q);
+      return true;
+    });
+    if (!claimed) {
+      deferred.push({
+        threadId: candidate.threadId,
+        reason: "already_claimed",
+        readyAt: isoUtc(host.now() + 30),
+      });
+      continue;
+    }
+
+    // Live inspection (unlocked) right before `claude update` / `t3 thread send`.
     const finalCheck = inspectT3ThreadState(
       opts.t3Home,
       opts.explicitT3Home,
@@ -1389,7 +1417,7 @@ async function drainOnce(
       host,
     );
     if (finalCheck.action === "skip") {
-      await withLock(join(opts.stateDir, ".resume.lock"), () => {
+      await withResumeLock(opts.stateDir, () => {
         const nowSkip = host.now();
         const q = readQueue(opts.stateDir).filter((e) => e.id !== candidate.id);
         const st = readState(opts.stateDir);
@@ -1411,6 +1439,51 @@ async function drainOnce(
       continue;
     }
 
+    // Client-version error: run `claude update` only after confirming the thread will be resumed,
+    // and record cooldown on both success and failure.
+    if (candidate.category === "client_version" && candidate.provider === "claude") {
+      const nowForUpdate = host.now();
+      if (
+        snapshotState.lastUpdateAt === null ||
+        nowForUpdate - snapshotState.lastUpdateAt >= UPDATE_COOLDOWN_S
+      ) {
+        const updateRes = runClaudeUpdate(host);
+        snapshotState.lastUpdateAt = nowForUpdate;
+        if (!updateRes.ok) {
+          const failRes = await recordFailedAttempt(
+            opts.stateDir,
+            candidate.id,
+            candidate.threadId,
+            candidate.provider,
+            updateRes.detail ?? "claude update failed",
+            60,
+            nowForUpdate,
+            { recordUpdateCooldown: true },
+          );
+          if (failRes.outcome === "exhausted") {
+            exhausted.push({
+              threadId: candidate.threadId,
+              reason: updateRes.detail ?? "claude update failed",
+            });
+          } else {
+            deferred.push({
+              threadId: candidate.threadId,
+              reason: "claude_update_failed",
+              readyAt: isoUtc(failRes.readyAt),
+            });
+          }
+          continue;
+        }
+        updatedClaude = true;
+        appendHistory(opts.stateDir, {
+          time: isoUtc(nowForUpdate),
+          action: "update_ran",
+          provider: "claude",
+          threadId: candidate.threadId,
+        });
+      }
+    }
+
     const message = formatResumeMessage(candidate.category, candidate.id);
     const sendRes = sendT3Resume(
       opts.t3Cli,
@@ -1422,73 +1495,68 @@ async function drainOnce(
     );
 
     const nowAfter = host.now();
-    await withLock(join(opts.stateDir, ".resume.lock"), () => {
-      const q = readQueue(opts.stateDir);
-      const st = readState(opts.stateDir);
-      st.lastUpdateAt = state.lastUpdateAt;
-      const idx = q.findIndex((e) => e.id === candidate.id);
-      if (sendRes.ok) {
-        if (idx >= 0) {
-          q.splice(idx, 1);
-        }
+    if (sendRes.ok) {
+      await withResumeLock(opts.stateDir, () => {
+        const q = readQueue(opts.stateDir).filter((e) => e.id !== candidate.id);
+        const st = readState(opts.stateDir);
+        st.lastUpdateAt = snapshotState.lastUpdateAt;
+        st.lastSentAtGlobal = nowAfter;
         st.lastSentAt[candidate.provider] = nowAfter;
-        state.lastSentAt[candidate.provider] = nowAfter;
         if (candidate.runId) {
           st.handledRuns[candidate.runId] = nowAfter;
         }
-        st.threadBackoff[candidate.threadId as string] = {
+        st.threadBackoff[candidate.threadId] = {
           attempts: candidate.attempts + 1,
           updatedAt: nowAfter,
         };
-        sent.push({
-          threadId: candidate.threadId as string,
-          provider: candidate.provider,
-          category: candidate.category,
-        });
-        sentCountByProvider.set(candidate.provider, alreadySentForProvider + 1);
-        appendHistory(opts.stateDir, {
-          time: isoUtc(nowAfter),
-          action: "sent",
+        writeQueue(opts.stateDir, q);
+        writeState(opts.stateDir, st, nowAfter);
+      });
+      snapshotState.lastSentAtGlobal = nowAfter;
+      snapshotState.lastSentAt[candidate.provider] = nowAfter;
+      sent.push({
+        threadId: candidate.threadId,
+        provider: candidate.provider,
+        category: candidate.category,
+      });
+      totalSent += 1;
+      sentCountByProvider.set(candidate.provider, providerSent + 1);
+      appendHistory(opts.stateDir, {
+        time: isoUtc(nowAfter),
+        action: "sent",
+        threadId: candidate.threadId,
+        provider: candidate.provider,
+        category: candidate.category,
+        error: candidate.error,
+        resetAt: isoOrNull(candidate.resetAt),
+        resetKind: candidate.resetKind,
+        attempt: candidate.attempts + 1,
+      });
+    } else {
+      const failRes = await recordFailedAttempt(
+        opts.stateDir,
+        candidate.id,
+        candidate.threadId,
+        candidate.provider,
+        sendRes.detail ?? "t3 thread send failed",
+        30,
+        nowAfter,
+      );
+      if (failRes.outcome === "exhausted") {
+        exhausted.push({ threadId: candidate.threadId, reason: sendRes.detail ?? "t3 thread send failed" });
+      } else {
+        deferred.push({
           threadId: candidate.threadId,
-          provider: candidate.provider,
-          category: candidate.category,
-          error: candidate.error,
-          resetAt: isoOrNull(candidate.resetAt),
-          resetKind: candidate.resetKind,
-          attempt: candidate.attempts + 1,
+          reason: "send_failed_backoff",
+          readyAt: isoUtc(failRes.readyAt),
         });
-      } else if (idx >= 0) {
-        const target = q[idx] as ResumeEntry;
-        target.attempts += 1;
-        target.lastError = sendRes.detail;
-        if (target.attempts >= target.maxAttempts) {
-          q.splice(idx, 1);
-          exhausted.push({
-            threadId: candidate.threadId as string,
-            reason: sendRes.detail ?? "t3 thread send failed",
-          });
-          appendHistory(opts.stateDir, {
-            time: isoUtc(nowAfter),
-            action: "exhausted",
-            threadId: candidate.threadId,
-            provider: candidate.provider,
-            reason: sendRes.detail ?? "t3 thread send failed",
-          });
-        } else {
-          target.readyAt = nowAfter + backoffSeconds(target.attempts, 30);
-          deferred.push({
-            threadId: candidate.threadId as string,
-            reason: "send_failed_backoff",
-            readyAt: isoUtc(target.readyAt),
-          });
-        }
       }
-      writeQueue(opts.stateDir, q);
-      writeState(opts.stateDir, st, nowAfter);
-    });
+    }
   }
 
-  const remaining = readQueue(opts.stateDir).length;
+  const remaining = opts.dryRun
+    ? Math.max(0, candidates.length - sent.length)
+    : readQueue(opts.stateDir).length;
   return {
     scanned,
     sent,
@@ -1526,137 +1594,143 @@ function renderDrainReport(report: DrainReport): string {
   return `agent-pace resume: ${parts.join(", ")}\n`;
 }
 
+const DRAIN_DEFS: readonly OptionDef[] = [
+  { flag: "--state", kind: "value" },
+  { flag: "--t3-home", kind: "value" },
+  { flag: "--t3-cli", kind: "value" },
+  { flag: "--max-per-drain", kind: "value" },
+  { flag: "--stagger", kind: "value" },
+  { flag: "--max-attempts", kind: "value" },
+  { flag: "--auth-notify", kind: "value" },
+  { flag: "--scan-since", kind: "value" },
+  { flag: "--interval", kind: "value" },
+  { flag: "--no-scan-t3", kind: "bool" },
+  { flag: "--skip-pace-check", kind: "bool" },
+  { flag: "--dry-run", kind: "bool" },
+  { flag: "--watch", kind: "bool" },
+  { flag: "--json", kind: "bool" },
+];
+
 async function runDrain(argv: readonly string[], prog: string, host: Host): Promise<number> {
-  let stateDir = defaultStateDirectory(host.env);
-  let t3HomeFlag: string | null = null;
-  let t3CliFlag: string | null = null;
-  let maxPerDrain = DEFAULT_MAX_PER_DRAIN;
-  let staggerS = DEFAULT_STAGGER_S;
-  let maxAttempts = DEFAULT_MAX_ATTEMPTS;
-  let authNotify: string | null = null;
-  let scanT3 = true;
-  let scanSinceRaw: string | null = null;
-  let skipPaceCheck = false;
-  let dryRun = false;
-  let watch = false;
-  let intervalS = DEFAULT_INTERVAL_S;
-  let jsonOut = false;
-
-  for (let i = 0; i < argv.length; ) {
-    const arg = argv[i] ?? "";
-    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (name === "-h" || name === "--help") {
-      host.stdout(drainHelp(prog));
-      return 0;
-    }
-    if (name === "--no-scan-t3") {
-      scanT3 = false;
-      i++;
-      continue;
-    }
-    if (name === "--skip-pace-check") {
-      skipPaceCheck = true;
-      i++;
-      continue;
-    }
-    if (name === "--dry-run") {
-      dryRun = true;
-      i++;
-      continue;
-    }
-    if (name === "--watch") {
-      watch = true;
-      i++;
-      continue;
-    }
-    if (name === "--json") {
-      jsonOut = true;
-      i++;
-      continue;
-    }
-    const { value, next } = takeFlagValue(argv, i, name);
-    switch (name) {
-      case "--state":
-        stateDir = value;
-        break;
-      case "--t3-home":
-        t3HomeFlag = value;
-        break;
-      case "--t3-cli":
-        t3CliFlag = value;
-        break;
-      case "--max-per-drain":
-        maxPerDrain = parsePositiveInt(value, "--max-per-drain");
-        break;
-      case "--stagger":
-        staggerS = parseNonNegativeFloat(value, "--stagger");
-        break;
-      case "--max-attempts":
-        maxAttempts = parsePositiveInt(value, "--max-attempts");
-        break;
-      case "--auth-notify":
-        authNotify = value;
-        break;
-      case "--scan-since":
-        scanSinceRaw = value;
-        break;
-      case "--interval":
-        intervalS = parseNonNegativeInt(value, "--interval");
-        break;
-      default:
-        throw new UsageError(`error: unrecognized arguments: ${arg}`);
-    }
-    i = next;
+  const parsed = parseFlags(argv, DRAIN_DEFS);
+  if (parsed.kind === "help") {
+    host.stdout(DRAIN_HELP(prog, host));
+    return 0;
   }
-
-  let scanSince: number | null = null;
-  if (scanSinceRaw !== null) {
-    const parsed = parseResetTime(scanSinceRaw, host.now(), host.timeZone, { allowBareEpoch: true });
-    if (parsed === null) {
-      throw new UsageError(`error: argument --scan-since: invalid timestamp: ${stringRepr(scanSinceRaw)}`);
-    }
-    scanSince = parsed.resetAt;
+  if (parsed.kind === "error") {
+    return usageFail(prog, DRAIN_USAGE(prog), parsed.message, host);
   }
+  const f = parsed.flags;
+  const usage = DRAIN_USAGE(prog);
 
-  const t3Home = t3HomeDirectory(host.env, t3HomeFlag);
-  const explicitT3Home = t3HomeFlag !== null || Boolean(host.env.T3CODE_HOME);
-  const t3Cli = resolveT3Cli(host, t3CliFlag);
-
-  for (;;) {
-    const report = await drainOnce(
-      {
-        stateDir,
-        t3Home,
-        explicitT3Home,
-        t3Cli,
-        maxPerDrain,
-        staggerS,
-        maxAttempts,
-        authNotify,
-        scanT3,
-        scanSince,
-        skipPaceCheck,
-        dryRun,
-      },
+  const stateDir = strFlag(f, "--state") ?? defaultStateDirectory(host.env);
+  const maxPerDrainRaw = strFlag(f, "--max-per-drain");
+  const maxPerDrain = maxPerDrainRaw === null ? DEFAULT_MAX_PER_DRAIN : parseIntText(maxPerDrainRaw);
+  if (maxPerDrain === null || maxPerDrain <= 0) {
+    return usageFail(
+      prog,
+      usage,
+      `argument --max-per-drain: invalid positive integer: ${stringRepr(maxPerDrainRaw ?? "")}`,
       host,
     );
-    // Only apply explicit --scan-since on the first tick in --watch mode.
-    scanSince = null;
-    if (jsonOut) {
-      host.stdout(
-        `${dumps({
-          scanned: report.scanned,
-          sent: report.sent,
-          skipped: report.skipped,
-          deferred: report.deferred,
-          auth_notified: report.authNotified,
-          updated: report.updated,
-          exhausted: report.exhausted,
-          remaining: report.remaining,
-        })}\n`,
+  }
+
+  const staggerRaw = strFlag(f, "--stagger");
+  const staggerS = staggerRaw === null ? DEFAULT_STAGGER_S : parseFloatText(staggerRaw);
+  if (staggerS === null || !Number.isFinite(staggerS) || staggerS < 0) {
+    return usageFail(
+      prog,
+      usage,
+      `argument --stagger: invalid non-negative number: ${stringRepr(staggerRaw ?? "")}`,
+      host,
+    );
+  }
+
+  const maxAttemptsRaw = strFlag(f, "--max-attempts");
+  const maxAttempts = maxAttemptsRaw === null ? DEFAULT_MAX_ATTEMPTS : parseIntText(maxAttemptsRaw);
+  if (maxAttempts === null || maxAttempts <= 0) {
+    return usageFail(
+      prog,
+      usage,
+      `argument --max-attempts: invalid positive integer: ${stringRepr(maxAttemptsRaw ?? "")}`,
+      host,
+    );
+  }
+
+  const intervalRaw = strFlag(f, "--interval");
+  const intervalS = intervalRaw === null ? DEFAULT_INTERVAL_S : parseIntText(intervalRaw);
+  if (intervalS === null || intervalS <= 0) {
+    return usageFail(
+      prog,
+      usage,
+      `argument --interval: invalid positive integer: ${stringRepr(intervalRaw ?? "")}`,
+      host,
+    );
+  }
+
+  const scanSinceRaw = strFlag(f, "--scan-since");
+  let scanSince: number | null = null;
+  if (scanSinceRaw !== null) {
+    scanSince = parseSinceTime(scanSinceRaw, host.now(), host.timeZone);
+    if (scanSince === null) {
+      return usageFail(
+        prog,
+        usage,
+        `argument --scan-since: invalid timestamp or duration: ${stringRepr(scanSinceRaw)}`,
+        host,
       );
-    } else {
-      host.stdout(renderDrainReport(report));
+    }
+  }
+
+  const t3HomeFlag = strFlag(f, "--t3-home");
+  const t3Home = t3HomeDirectory(host.env, t3HomeFlag);
+  const explicitT3Home = t3HomeFlag !== null || Boolean(host.env.T3CODE_HOME);
+  const t3Cli = resolveT3Cli(host, strFlag(f, "--t3-cli"));
+  const watch = boolFlag(f, "--watch");
+  const jsonOut = boolFlag(f, "--json");
+
+  for (;;) {
+    try {
+      const report = await drainOnce(
+        {
+          stateDir,
+          t3Home,
+          explicitT3Home,
+          t3Cli,
+          maxPerDrain,
+          staggerS,
+          maxAttempts,
+          authNotify: strFlag(f, "--auth-notify"),
+          scanT3: !boolFlag(f, "--no-scan-t3"),
+          scanSince,
+          skipPaceCheck: boolFlag(f, "--skip-pace-check"),
+          dryRun: boolFlag(f, "--dry-run"),
+        },
+        host,
+      );
+      scanSince = null;
+      if (jsonOut) {
+        host.stdout(
+          `${dumps({
+            scanned: report.scanned,
+            sent: report.sent,
+            skipped: report.skipped,
+            deferred: report.deferred,
+            auth_notified: report.authNotified,
+            updated: report.updated,
+            exhausted: report.exhausted,
+            remaining: report.remaining,
+          })}\n`,
+        );
+      } else {
+        host.stdout(renderDrainReport(report));
+      }
+    } catch (error) {
+      const text = survivableErrorText(error);
+      if (text === null || !watch) {
+        throw error;
+      }
+      host.stderr(`agent-pace resume: ${text}\n`);
     }
     if (!watch) {
       return 0;
@@ -1665,31 +1739,21 @@ async function runDrain(argv: readonly string[], prog: string, host: Host): Prom
   }
 }
 
+const STATUS_DEFS: readonly OptionDef[] = [
+  { flag: "--state", kind: "value" },
+  { flag: "--json", kind: "bool" },
+];
+
 async function runStatus(argv: readonly string[], prog: string, host: Host): Promise<number> {
-  let stateDir = defaultStateDirectory(host.env);
-  let jsonOut = false;
-
-  for (let i = 0; i < argv.length; ) {
-    const arg = argv[i] ?? "";
-    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (name === "-h" || name === "--help") {
-      host.stdout(statusHelp(prog));
-      return 0;
-    }
-    if (name === "--json") {
-      jsonOut = true;
-      i++;
-      continue;
-    }
-    const { value, next } = takeFlagValue(argv, i, name);
-    if (name === "--state") {
-      stateDir = value;
-    } else {
-      throw new UsageError(`error: unrecognized arguments: ${arg}`);
-    }
-    i = next;
+  const parsed = parseFlags(argv, STATUS_DEFS);
+  if (parsed.kind === "help") {
+    host.stdout(STATUS_HELP(prog, host));
+    return 0;
   }
-
+  if (parsed.kind === "error") {
+    return usageFail(prog, STATUS_USAGE(prog), parsed.message, host);
+  }
+  const stateDir = strFlag(parsed.flags, "--state") ?? defaultStateDirectory(host.env);
   const queue = readQueue(stateDir);
   const state = readState(stateDir);
   const pendingAuth = listPendingAuth(stateDir).map((p) => ({
@@ -1700,7 +1764,7 @@ async function runStatus(argv: readonly string[], prog: string, host: Host): Pro
     notifiedAt: isoOrNull(p.notifiedAt),
   }));
 
-  if (jsonOut) {
+  if (boolFlag(parsed.flags, "--json")) {
     host.stdout(
       `${dumps({
         queued: queue.map((e) => entryToJson(e, true)),
@@ -1718,7 +1782,7 @@ async function runStatus(argv: readonly string[], prog: string, host: Host): Pro
   host.stdout(`agent-pace resume: ${numberText(queue.length)} queued\n`);
   for (const e of queue) {
     host.stdout(
-      `  ${e.provider} ${e.threadId ?? "(non-t3)"} [${e.category}] status=${e.status} ready=${isoUtc(e.readyAt)} attempts=${numberText(e.attempts)}/${numberText(e.maxAttempts)}\n`,
+      `  ${e.provider} ${e.threadId} [${e.category}] status=${e.status} ready=${isoUtc(e.readyAt)} attempts=${numberText(e.attempts)}/${numberText(e.maxAttempts)}\n`,
     );
   }
   for (const p of pendingAuth) {
@@ -1729,54 +1793,53 @@ async function runStatus(argv: readonly string[], prog: string, host: Host): Pro
   return 0;
 }
 
-async function runClear(argv: readonly string[], prog: string, host: Host): Promise<number> {
-  let stateDir = defaultStateDirectory(host.env);
-  let threadId: string | null = null;
-  let clearAll = false;
-  let jsonOut = false;
+const CLEAR_DEFS: readonly OptionDef[] = [
+  { flag: "--thread", kind: "value" },
+  { flag: "--all", kind: "bool" },
+  { flag: "--state", kind: "value" },
+  { flag: "--json", kind: "bool" },
+];
 
-  for (let i = 0; i < argv.length; ) {
-    const arg = argv[i] ?? "";
-    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (name === "-h" || name === "--help") {
-      host.stdout(clearHelp(prog));
-      return 0;
-    }
-    if (name === "--all") {
-      clearAll = true;
-      i++;
-      continue;
-    }
-    if (name === "--json") {
-      jsonOut = true;
-      i++;
-      continue;
-    }
-    const { value, next } = takeFlagValue(argv, i, name);
-    if (name === "--state") {
-      stateDir = value;
-    } else if (name === "--thread") {
-      threadId = value;
-    } else {
-      throw new UsageError(`error: unrecognized arguments: ${arg}`);
-    }
-    i = next;
+async function runClear(argv: readonly string[], prog: string, host: Host): Promise<number> {
+  const parsed = parseFlags(argv, CLEAR_DEFS);
+  if (parsed.kind === "help") {
+    host.stdout(CLEAR_HELP(prog, host));
+    return 0;
   }
+  if (parsed.kind === "error") {
+    return usageFail(prog, CLEAR_USAGE(prog), parsed.message, host);
+  }
+  const f = parsed.flags;
+  const stateDir = strFlag(f, "--state") ?? defaultStateDirectory(host.env);
+  const threadId = strFlag(f, "--thread");
+  const clearAll = boolFlag(f, "--all");
 
   if (!clearAll && threadId === null) {
-    throw new UsageError("error: pass --thread ID or --all");
+    return usageFail(prog, CLEAR_USAGE(prog), "pass --thread ID or --all", host);
   }
 
-  mkdirSync(stateDir, { recursive: true });
-  const removed = await withLock(join(stateDir, ".resume.lock"), () => {
+  const removed = await withResumeLock(stateDir, () => {
     const queue = readQueue(stateDir);
     const kept = clearAll ? [] : queue.filter((e) => e.threadId !== threadId);
     const count = queue.length - kept.length;
     writeQueue(stateDir, kept);
+
+    for (const rec of listPendingAuth(stateDir)) {
+      if (clearAll) {
+        clearPendingAuth(stateDir, rec.provider);
+      } else if (threadId !== null && rec.threadIds.includes(threadId)) {
+        const remainingThreads = rec.threadIds.filter((id) => id !== threadId);
+        if (remainingThreads.length === 0) {
+          clearPendingAuth(stateDir, rec.provider);
+        } else {
+          writePendingAuth(stateDir, { ...rec, threadIds: remainingThreads });
+        }
+      }
+    }
     return count;
   });
 
-  if (jsonOut) {
+  if (boolFlag(f, "--json")) {
     host.stdout(`${dumps({ removed })}\n`);
   } else {
     host.stdout(`agent-pace resume: removed ${numberText(removed)} entry(s)\n`);
@@ -1786,32 +1849,30 @@ async function runClear(argv: readonly string[], prog: string, host: Host): Prom
 
 export async function resumeMain(argv: readonly string[], prog: string, host: Host): Promise<number> {
   const sub = argv[0];
-  if (sub === undefined || sub === "-h" || sub === "--help") {
-    host.stdout(rootHelp(prog));
-    return sub === undefined ? 2 : 0;
+  if (sub === "-h" || sub === "--help") {
+    host.stdout(ROOT_HELP(prog));
+    return 0;
   }
-  try {
-    if (sub === "enqueue") {
-      return await runEnqueue(argv.slice(1), prog, host);
-    }
-    if (sub === "drain") {
-      return await runDrain(argv.slice(1), prog, host);
-    }
-    if (sub === "status") {
-      return await runStatus(argv.slice(1), prog, host);
-    }
-    if (sub === "clear") {
-      return await runClear(argv.slice(1), prog, host);
-    }
-    host.stderr(
-      `${prog}: error: invalid choice: ${stringRepr(sub)} (choose from 'enqueue', 'drain', 'status', 'clear')\n`,
-    );
-    return 2;
-  } catch (error) {
-    if (error instanceof UsageError) {
-      host.stderr(`${prog}: ${error.message}\n`);
-      return 2;
-    }
-    throw error;
+  if (sub === undefined) {
+    return usageFail(prog, ROOT_USAGE(prog), "the following arguments are required: subcommand", host);
   }
+  const subProg = `${prog} ${sub}`;
+  if (sub === "enqueue") {
+    return runEnqueue(argv.slice(1), subProg, host);
+  }
+  if (sub === "drain") {
+    return runDrain(argv.slice(1), subProg, host);
+  }
+  if (sub === "status") {
+    return runStatus(argv.slice(1), subProg, host);
+  }
+  if (sub === "clear") {
+    return runClear(argv.slice(1), subProg, host);
+  }
+  return usageFail(
+    prog,
+    ROOT_USAGE(prog),
+    `invalid choice: ${stringRepr(sub)} (choose from 'enqueue', 'drain', 'status', 'clear')`,
+    host,
+  );
 }

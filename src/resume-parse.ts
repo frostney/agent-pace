@@ -1,6 +1,6 @@
 // Parsing and classification for `agent-pace resume`: error categories, reset times
-// (hub 429 durations, session clock times, weekly dates, ISO timestamps), sign-in URL
-// extraction, and audit markers for auto-resumed threads.
+// (ISO timestamps, weekly dates, session clock times, hub 429 durations), lookback
+// timestamps, sign-in URL extraction/redaction, and audit markers for auto-resumed threads.
 
 import { parseIso } from "./time-format.ts";
 
@@ -17,6 +17,25 @@ export type ResetKind = "iso" | "duration" | "clock" | "date";
 export interface ParsedReset {
   readonly resetAt: number;
   readonly kind: ResetKind;
+}
+
+const VALID_CATEGORIES = new Set<string>([
+  "rate_limit",
+  "network",
+  "client_version",
+  "oauth_expired",
+  "max_output_tokens",
+  "non_retryable",
+]);
+
+const VALID_RESET_KINDS = new Set<string>(["iso", "duration", "clock", "date"]);
+
+export function isValidCategory(value: unknown): value is ResumeCategory {
+  return typeof value === "string" && VALID_CATEGORIES.has(value);
+}
+
+export function isValidResetKind(value: unknown): value is ResetKind {
+  return typeof value === "string" && VALID_RESET_KINDS.has(value);
 }
 
 export const RESUME_MARKER_PREFIX = "[agent-pace:auto-resume";
@@ -45,88 +64,92 @@ const NETWORK_RE =
   /\b(?:server_error|transport_error|timeout_error|econnrefused|econnreset|etimedout|enotfound|eai_again|epipe|connection\s+(?:refused|reset|failed|closed|lost)|network\s+error|fetch\s+failed|socket\s+hang\s+up|responseStreamDisconnected|process_exited_nonzero|stopped\s+this\s+turn\s+because\s+of\s+an\s+error|api_error|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|http\s+50[0234]|\b50[0234]\b)\b/i;
 
 /**
- * Maps a hook error name, failure code, details, and last assistant message to a resume category.
+ * Maps structured hook error fields (`error`, `code`, `failureClass`, `details`) to a resume
+ * category. Free-form assistant prose is never inspected for classification so normal text in
+ * `last_assistant_message` cannot reclassify a structured error.
  */
 export function classifyFailure(input: {
   readonly error?: string | null;
   readonly code?: string | null;
   readonly details?: string | null;
-  readonly message?: string | null;
   readonly failureClass?: string | null;
 }): ResumeCategory {
   const err = (input.error ?? "").trim().toLowerCase();
   const code = (input.code ?? "").trim();
   const cls = (input.failureClass ?? "").trim().toLowerCase();
-  const combined = [input.error, input.code, input.failureClass, input.details, input.message]
+  const detailText = [code, input.details]
     .filter((s): s is string => typeof s === "string" && s.length > 0)
     .join("\n");
 
-  // Client version errors often arrive wrapped as invalid_request or unknown.
-  if (CLIENT_VERSION_RE.test(combined)) {
-    return "client_version";
-  }
-
-  // OAuth / authentication failures must never auto-retry blindly.
+  // 1. Structured error / failureClass values take precedence.
   if (
     err === "authentication_failed" ||
     err === "oauth_org_not_allowed" ||
     err === "account_on_hold" ||
     err === "verification_required" ||
     err === "cloud_credential_error" ||
-    cls === "auth_error" ||
-    OAUTH_EXPIRED_RE.test(combined)
+    cls === "auth_error"
   ) {
     return "oauth_expired";
   }
 
-  // Explicitly non-retryable failures (content filter, invalid request, missing model).
-  if (
-    err === "invalid_request" ||
-    err === "model_not_found" ||
-    code === "cyberPolicy" ||
-    NON_RETRYABLE_RE.test(combined)
-  ) {
-    return "non_retryable";
+  if (err === "rate_limit" || err === "billing_error" || err === "overloaded" || cls === "usage_limit") {
+    return "rate_limit";
   }
 
   if (err === "max_output_tokens") {
     return "max_output_tokens";
   }
 
-  if (
-    err === "rate_limit" ||
-    err === "billing_error" ||
-    err === "overloaded" ||
-    cls === "usage_limit" ||
-    RATE_LIMIT_RE.test(combined)
-  ) {
-    return "rate_limit";
+  if (err === "model_not_found" || code === "cyberPolicy") {
+    return "non_retryable";
   }
 
-  if (
-    err === "server_error" ||
-    cls === "transport_error" ||
-    cls === "provider_error" ||
-    NETWORK_RE.test(combined)
-  ) {
+  // Client-version errors often arrive as invalid_request, provider_error, or unknown.
+  if (detailText && CLIENT_VERSION_RE.test(detailText)) {
+    return "client_version";
+  }
+
+  if (err === "invalid_request") {
+    return "non_retryable";
+  }
+
+  if (err === "server_error" || cls === "transport_error") {
     return "network";
   }
 
-  if (err === "unknown" && combined.trim().length > 0) {
+  // 2. Fallback for generic error names (`unknown`, `provider_error`, empty): inspect details/code only.
+  if (detailText) {
+    if (OAUTH_EXPIRED_RE.test(detailText)) {
+      return "oauth_expired";
+    }
+    if (NON_RETRYABLE_RE.test(detailText)) {
+      return "non_retryable";
+    }
+    if (RATE_LIMIT_RE.test(detailText)) {
+      return "rate_limit";
+    }
+    if (NETWORK_RE.test(detailText)) {
+      return "network";
+    }
+  }
+
+  if (cls === "provider_error") {
     return "network";
   }
 
   return "non_retryable";
 }
 
-const URL_RE = /https:\/\/[^\s<>"'`]+/gi;
+const HTTPS_URL_RE = /https:\/\/[^\s<>"'`]+/gi;
+const ANY_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
 
 /** Extracts the first https sign-in URL from error details, stripping trailing punctuation. */
 export function extractSignInUrl(text: string | null | undefined): string | null {
   if (!text) {
     return null;
   }
-  const matches = text.match(URL_RE);
+  const matches = text.match(HTTPS_URL_RE);
   if (!matches) {
     return null;
   }
@@ -144,12 +167,12 @@ export function extractSignInUrl(text: string | null | undefined): string | null
   return null;
 }
 
-/** Replaces https URLs in details text with a placeholder so sign-in links never leak to stdout. */
+/** Replaces http/https URLs in details text so sign-in links never leak to stdout or logs. */
 export function redactUrls(text: string | null): string | null {
   if (text === null) {
     return null;
   }
-  return text.replace(URL_RE, "<redacted-url>");
+  return text.replace(ANY_URL_RE, "<redacted-url>");
 }
 
 const MONTHS: Readonly<Record<string, number>> = {
@@ -340,18 +363,31 @@ function parseClockFields(
 }
 
 const ISO_EMBEDDED_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/;
-const ISO_DATE_ONLY_RE = /\b(?:resets?|until|after|on)\s+(\d{4}-\d{2}-\d{2})\b/i;
+const ISO_DATE_ONLY_RE = /\b(?:resets?|until|after|on)\s+(\d{4}-\d{2}-\d{2})\b/gi;
 
-// Hub 429 durations: "Retry-After: 120", "try again in 3m 20s", "resets in 2h 15m", "cooldown 45s"
-const DURATION_CONTEXT_RE =
-  /\b(?:retry[- ]after|try\s+again\s+in|resets?\s+in|wait(?:\s+for)?|cooldown(?:\s+for|\s+of)?|available\s+in|back\s+in|in)\s*:?\s*((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s*,?\s*(?:and\s+)?|\s*)?)+|\d+(?=\s*(?:[,.;)\n]|$)))/gi;
-const DURATION_UNIT_RE = /(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
+// Strict unit pattern: milliseconds before minutes/seconds; word boundary prevents "500ms" -> 500m
+// and "3 months" -> 3m.
+const UNIT_PAT = "(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)";
+const DURATION_PART_PAT = `\\d+\\s*${UNIT_PAT}(?=$|[^a-zA-Z])`;
+const DURATION_SEQ_PAT = `(?:${DURATION_PART_PAT}(?:\\s*,?\\s*(?:and\\s+)?|\\s*)?)+`;
 
-function parseDurationSeconds(snippet: string): number | null {
+// Hub 429 durations: "Retry-After: 120", "try again in 3m 20s", "resets in 2h 15m", "cooldown 45s".
+// Deliberately excludes bare "in <N><unit>" so phrases like "in 5h window, resets 3am" do not match.
+const DURATION_CONTEXT_RE = new RegExp(
+  `\\b(?:retry[- ]after|try\\s+again\\s+in|retrying\\s+in|resets?\\s+in|wait(?:\\s+for)?|cooldown(?:\\s+for|\\s+of)?|available\\s+in|back\\s+in)\\s*:?\\s*(${DURATION_SEQ_PAT}|\\d+(?=\\s*(?:[,.;)\\n]|$)))`,
+  "gi",
+);
+const DURATION_UNIT_RE = new RegExp(`(\\d+)\\s*(${UNIT_PAT})(?=$|[^a-zA-Z])`, "gi");
+const BARE_DURATION_RE = new RegExp(`^\\s*${DURATION_SEQ_PAT}\\s*$`, "i");
+
+export function parseDurationSeconds(snippet: string): number | null {
   const trimmed = snippet.trim();
   if (/^\d+$/.test(trimmed)) {
     const secs = Number(trimmed);
     return secs > 0 ? secs : null;
+  }
+  if (!BARE_DURATION_RE.test(trimmed)) {
+    return null;
   }
   let total = 0;
   let matched = false;
@@ -363,7 +399,9 @@ function parseDurationSeconds(snippet: string): number | null {
       continue;
     }
     matched = true;
-    if (unit.startsWith("d")) {
+    if (unit === "ms" || unit.startsWith("msec") || unit.startsWith("millisecond")) {
+      total += amount / 1000;
+    } else if (unit.startsWith("d")) {
       total += amount * 86400;
     } else if (unit.startsWith("h")) {
       total += amount * 3600;
@@ -373,7 +411,10 @@ function parseDurationSeconds(snippet: string): number | null {
       total += amount;
     }
   }
-  return matched && total > 0 ? total : null;
+  if (!matched || total <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.ceil(total));
 }
 
 const MONTH_NAMES =
@@ -381,27 +422,19 @@ const MONTH_NAMES =
 const TZ_TOKEN =
   "(?:\\(([A-Za-z_]+\\/[A-Za-z0-9_+\\-]+(?:\\/[A-Za-z0-9_+\\-]+)?|UTC|GMT|[A-Z]{2,5})\\)|\\b(UTC|GMT|[A-Z]{2,5}|[A-Za-z_]+\\/[A-Za-z0-9_+\\-]+)\\b)";
 
-// Date formats:
-//   "resets Dec 10, 2pm (UTC)"
-//   "resets Dec 10 at 10:03am (UTC)"
-//   "resets Dec 10, 2026 14:00 UTC"
-//   "resets Aug 8"
-//   "resets Thu, Dec 10, 2026"
 const DATE_MONTH_FIRST_RE = new RegExp(
   `\\b(?:resets?|until|after)\\s+(?:(?:at|on)\\s+)?(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\\s+)?(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?(?:(?:,?\\s*(?:at\\s+)?|\\s+at\\s+)(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?)?(?:\\s*${TZ_TOKEN})?`,
-  "i",
+  "gi",
 );
 
-// Day-first dates: "resets 10 Dec 14:00 UTC", "resets 10 Dec, 2pm (UTC)", "resets 10 Dec"
 const DATE_DAY_FIRST_RE = new RegExp(
   `\\b(?:resets?|until|after)\\s+(?:(?:at|on)\\s+)?(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_NAMES})(?:,?\\s*(\\d{4}))?(?:(?:,?\\s*(?:at\\s+)?|\\s+at\\s+)(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?)?(?:\\s*${TZ_TOKEN})?`,
-  "i",
+  "gi",
 );
 
-// Session clock time: "resets 5pm (UTC)", "resets 3:30pm (Europe/Berlin)", "resets at 14:00 UTC", "resets 05:00"
 const CLOCK_RE = new RegExp(
   `\\b(?:resets?|until|after)\\s+(?:at\\s+)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?(?:\\s*${TZ_TOKEN})?`,
-  "i",
+  "gi",
 );
 
 function resolveDateMatch(
@@ -427,7 +460,6 @@ function resolveDateMatch(
   let hour = 0;
   let minute = 0;
   if (hourRaw !== undefined) {
-    // Reject bare numbers with neither ":" nor am/pm (avoid matching a year or stray number).
     if (minuteRaw === undefined && ampmRaw === undefined) {
       return null;
     }
@@ -455,11 +487,8 @@ function resolveDateMatch(
 
 /**
  * Parses a reset timestamp from error text or an explicit reset string.
- * Supports:
- * - ISO 8601 timestamps (and explicit unix epoch seconds when `allowBareEpoch` is true)
- * - Durations (hub 429s / Retry-After: "Retry-After: 120", "try again in 3m 20s", "resets in 2h 15m")
- * - Weekly dates ("resets Dec 10, 2pm (UTC)", "resets Aug 8", "resets 10 Dec 14:00 UTC", "resets 2026-12-10")
- * - Session clock times ("resets 5pm (UTC)", "resets 3:30pm (Europe/Berlin)", "resets at 14:00 UTC")
+ * Order: explicit epoch/bare duration (flag only) -> ISO 8601 -> weekly date -> session clock time
+ * -> contextual duration (hub 429s / Retry-After).
  */
 export function parseResetTime(
   text: string | null | undefined,
@@ -475,33 +504,135 @@ export function parseResetTime(
     return null;
   }
 
-  // 1. Bare unix epoch seconds (when explicitly passed via --reset-at)
-  if (options.allowBareEpoch && /^\d{9,13}(?:\.\d+)?$/.test(trimmed)) {
-    const n = Number(trimmed);
-    if (Number.isFinite(n)) {
-      return { resetAt: n > 1e12 ? n / 1000 : n, kind: "iso" };
+  // 1. Bare unix epoch seconds or bare duration (only for explicit --reset-at flag values).
+  if (options.allowBareEpoch) {
+    if (/^\d{9,13}(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) {
+        return { resetAt: n > 1e12 ? n / 1000 : n, kind: "iso" };
+      }
+    }
+    if (/[a-zA-Z]/.test(trimmed)) {
+      const bareDur = parseDurationSeconds(trimmed);
+      if (bareDur !== null) {
+        return { resetAt: observedAt + bareDur, kind: "duration" };
+      }
     }
   }
 
-  // 2. Embedded or full ISO 8601 timestamp with time and offset/Z
+  // 2. Embedded or full ISO 8601 timestamp with time and offset/Z.
   const isoMatch = ISO_EMBEDDED_RE.exec(trimmed);
   if (isoMatch?.[1]) {
     try {
-      return { resetAt: parseIso(isoMatch[1]), kind: "iso" };
+      return { resetAt: parseIso(isoMatch[1].replaceAll("Z", "+00:00")), kind: "iso" };
     } catch {
       // fall through
     }
   }
 
-  // 3. Bare duration (when passed directly via --reset-at, e.g. "45s" or "2m 30s")
-  if (options.allowBareEpoch) {
-    const bareDur = parseDurationSeconds(trimmed);
-    if (bareDur !== null && /[a-zA-Z]/.test(trimmed)) {
-      return { resetAt: observedAt + bareDur, kind: "duration" };
+  // 3. Weekly dates (before clock times and generic durations).
+  DATE_MONTH_FIRST_RE.lastIndex = 0;
+  for (let m = DATE_MONTH_FIRST_RE.exec(trimmed); m !== null; m = DATE_MONTH_FIRST_RE.exec(trimmed)) {
+    if (m[1] && m[2]) {
+      const parsed = resolveDateMatch(
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5],
+        m[6],
+        m[7] ?? m[8],
+        observedAt,
+        defaultTimeZone,
+      );
+      if (parsed !== null) {
+        return parsed;
+      }
     }
   }
 
-  // 4. Contextual durations (hub 429s, Retry-After, "try again in 3m 20s", "resets in 2h 15m")
+  DATE_DAY_FIRST_RE.lastIndex = 0;
+  for (let m = DATE_DAY_FIRST_RE.exec(trimmed); m !== null; m = DATE_DAY_FIRST_RE.exec(trimmed)) {
+    if (m[1] && m[2]) {
+      const parsed = resolveDateMatch(
+        m[2],
+        m[1],
+        m[3],
+        m[4],
+        m[5],
+        m[6],
+        m[7] ?? m[8],
+        observedAt,
+        defaultTimeZone,
+      );
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+
+  ISO_DATE_ONLY_RE.lastIndex = 0;
+  for (let m = ISO_DATE_ONLY_RE.exec(trimmed); m !== null; m = ISO_DATE_ONLY_RE.exec(trimmed)) {
+    if (m[1]) {
+      const [y, mo, d] = m[1].split("-").map(Number);
+      if (y !== undefined && mo !== undefined && d !== undefined) {
+        const tz = defaultTimeZone ?? "UTC";
+        const epoch = zonedWallToEpoch({ year: y, month: mo, day: d, hour: 0, minute: 0, second: 0 }, tz);
+        if (epoch !== null) {
+          return { resetAt: epoch, kind: "date" };
+        }
+      }
+    }
+  }
+
+  // 4. Session clock times ("resets 5pm (UTC)", "resets 3:30pm (Europe/Berlin)", "resets at 14:00 UTC").
+  CLOCK_RE.lastIndex = 0;
+  for (let m = CLOCK_RE.exec(trimmed); m !== null; m = CLOCK_RE.exec(trimmed)) {
+    if (!m[1]) {
+      continue;
+    }
+    const hasMinute = m[2] !== undefined;
+    const hasAmPm = m[3] !== undefined;
+    if (!hasMinute && !hasAmPm) {
+      continue;
+    }
+    const clock = parseClockFields(m[1], m[2], m[3]);
+    if (clock === null) {
+      continue;
+    }
+    const tz = normalizeTimeZone(m[4] ?? m[5], defaultTimeZone);
+    const nowParts = wallPartsInZone(observedAt, tz);
+    let epoch = zonedWallToEpoch(
+      {
+        year: nowParts.year,
+        month: nowParts.month,
+        day: nowParts.day,
+        hour: clock.hour,
+        minute: clock.minute,
+        second: 0,
+      },
+      tz,
+    );
+    if (epoch !== null && epoch <= observedAt) {
+      const nextDay = addOneCalendarDay(nowParts.year, nowParts.month, nowParts.day);
+      epoch = zonedWallToEpoch(
+        {
+          year: nextDay.year,
+          month: nextDay.month,
+          day: nextDay.day,
+          hour: clock.hour,
+          minute: clock.minute,
+          second: 0,
+        },
+        tz,
+      );
+    }
+    if (epoch !== null) {
+      return { resetAt: epoch, kind: "clock" };
+    }
+  }
+
+  // 5. Contextual durations (hub 429s, Retry-After, "try again in 3m 20s", "resets in 2h 15m").
   DURATION_CONTEXT_RE.lastIndex = 0;
   for (let m = DURATION_CONTEXT_RE.exec(trimmed); m !== null; m = DURATION_CONTEXT_RE.exec(trimmed)) {
     const raw = m[1];
@@ -514,98 +645,40 @@ export function parseResetTime(
     }
   }
 
-  // 5. Weekly dates (check before clock time because "resets Dec 10, 2pm" contains a clock time too)
-  const monthFirst = DATE_MONTH_FIRST_RE.exec(trimmed);
-  if (monthFirst?.[1] && monthFirst[2]) {
-    const parsed = resolveDateMatch(
-      monthFirst[1],
-      monthFirst[2],
-      monthFirst[3],
-      monthFirst[4],
-      monthFirst[5],
-      monthFirst[6],
-      monthFirst[7] ?? monthFirst[8],
-      observedAt,
-      defaultTimeZone,
-    );
-    if (parsed !== null) {
-      return parsed;
-    }
-  }
-
-  const dayFirst = DATE_DAY_FIRST_RE.exec(trimmed);
-  if (dayFirst?.[1] && dayFirst[2]) {
-    const parsed = resolveDateMatch(
-      dayFirst[2],
-      dayFirst[1],
-      dayFirst[3],
-      dayFirst[4],
-      dayFirst[5],
-      dayFirst[6],
-      dayFirst[7] ?? dayFirst[8],
-      observedAt,
-      defaultTimeZone,
-    );
-    if (parsed !== null) {
-      return parsed;
-    }
-  }
-
-  const isoDateOnly = ISO_DATE_ONLY_RE.exec(trimmed);
-  if (isoDateOnly?.[1]) {
-    const [y, mo, d] = isoDateOnly[1].split("-").map(Number);
-    if (y !== undefined && mo !== undefined && d !== undefined) {
-      const tz = defaultTimeZone ?? "UTC";
-      const epoch = zonedWallToEpoch({ year: y, month: mo, day: d, hour: 0, minute: 0, second: 0 }, tz);
-      if (epoch !== null) {
-        return { resetAt: epoch, kind: "date" };
-      }
-    }
-  }
-
-  // 6. Session clock times ("resets 5pm (UTC)", "resets 3:30pm (Europe/Berlin)", "resets at 14:00 UTC")
-  const clockMatch = CLOCK_RE.exec(trimmed);
-  if (clockMatch?.[1]) {
-    const hasMinute = clockMatch[2] !== undefined;
-    const hasAmPm = clockMatch[3] !== undefined;
-    if (hasMinute || hasAmPm) {
-      const clock = parseClockFields(clockMatch[1], clockMatch[2], clockMatch[3]);
-      if (clock !== null) {
-        const tz = normalizeTimeZone(clockMatch[4] ?? clockMatch[5], defaultTimeZone);
-        const nowParts = wallPartsInZone(observedAt, tz);
-        let epoch = zonedWallToEpoch(
-          {
-            year: nowParts.year,
-            month: nowParts.month,
-            day: nowParts.day,
-            hour: clock.hour,
-            minute: clock.minute,
-            second: 0,
-          },
-          tz,
-        );
-        if (epoch !== null && epoch <= observedAt) {
-          const nextDay = addOneCalendarDay(nowParts.year, nowParts.month, nowParts.day);
-          epoch = zonedWallToEpoch(
-            {
-              year: nextDay.year,
-              month: nextDay.month,
-              day: nextDay.day,
-              hour: clock.hour,
-              minute: clock.minute,
-              second: 0,
-            },
-            tz,
-          );
-        }
-        if (epoch !== null) {
-          return { resetAt: epoch, kind: "clock" };
-        }
-      }
-    }
-  }
-
   return null;
+}
+
+/**
+ * Parses `--scan-since`: a lookback duration (`30m`, `2h`, `1d` -> `now - duration`),
+ * an ISO 8601 timestamp or date (`2026-12-05T12:00:00Z`, `2026-12-05`), or unix epoch seconds.
+ */
+export function parseSinceTime(raw: string, now: number, defaultTimeZone: string | undefined): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d{9,13}(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? (n > 1e12 ? n / 1000 : n) : null;
+  }
+  if (BARE_DURATION_RE.test(trimmed)) {
+    const secs = parseDurationSeconds(trimmed);
+    return secs !== null ? now - secs : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, mo, d] = trimmed.split("-").map(Number);
+    if (y !== undefined && mo !== undefined && d !== undefined) {
+      return zonedWallToEpoch(
+        { year: y, month: mo, day: d, hour: 0, minute: 0, second: 0 },
+        defaultTimeZone ?? "UTC",
+      );
+    }
+  }
+  try {
+    return parseIso(trimmed.replaceAll("Z", "+00:00"));
+  } catch {
+    return null;
+  }
 }
 
 /** Exponential backoff in seconds for transient network / server / update retries. */

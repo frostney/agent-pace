@@ -96,6 +96,17 @@ export function defaultStateDirectory(env: Host["env"]): string {
   return join(base, "agent-pace");
 }
 
+/** Defined entries of `host.env`, for Bun.spawnSync. */
+export function hostEnv(host: Host): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(host.env)) {
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 /**
  * How to start `name` with `args` as Python's subprocess did: found on the host's PATH, run
  * under the name it was given, with the host's environment. Null if it is not on PATH.
@@ -110,11 +121,5 @@ export function commandLine(
   if (path === null) {
     return null;
   }
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(host.env)) {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-  return { cmd: [path, ...args], options: { argv0: name, env } };
+  return { cmd: [path, ...args], options: { argv0: name, env: hostEnv(host) } };
 }

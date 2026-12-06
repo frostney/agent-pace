@@ -5,7 +5,7 @@
 import { Database } from "bun:sqlite";
 import { accessSync, constants, existsSync } from "node:fs";
 import { join } from "node:path";
-import { commandLine, type Host, homeDirectory } from "./host.ts";
+import { commandLine, type Host, homeDirectory, hostEnv } from "./host.ts";
 import { numberText } from "./python-format.ts";
 import { isRecord } from "./python-json.ts";
 import { isAutoResumeMessage } from "./resume-parse.ts";
@@ -14,7 +14,6 @@ import { parseIso } from "./time-format.ts";
 export interface ScannedT3Failure {
   readonly threadId: string;
   readonly runId: string;
-  readonly ordinal: number;
   readonly provider: string;
   readonly completedAt: number;
   readonly failureClass: string | null;
@@ -23,17 +22,39 @@ export interface ScannedT3Failure {
   readonly resetAt: number | null;
 }
 
+export type ThreadSkipReason =
+  | "thread_archived_or_deleted"
+  | "thread_running"
+  | "thread_already_resumed"
+  | "user_posted_since_error"
+  | "thread_not_found";
+
 export type ThreadInspection =
   | { readonly action: "proceed" }
-  | {
-      readonly action: "skip";
-      readonly reason:
-        | "thread_archived_or_deleted"
-        | "thread_running"
-        | "thread_already_resumed"
-        | "user_posted_since_error"
-        | "thread_not_found";
-    };
+  | { readonly action: "skip"; readonly reason: ThreadSkipReason };
+
+const ACTIVE_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+
+interface UserMessageCheck {
+  readonly createdAt: number | null;
+  readonly createdBy: string | null;
+  readonly text: string;
+}
+
+function userPostedAfter(messages: readonly UserMessageCheck[], failedAtSec: number): boolean {
+  for (const msg of messages) {
+    if (msg.createdAt === null || msg.createdAt <= failedAtSec + 1) {
+      continue;
+    }
+    if (isAutoResumeMessage(msg.text)) {
+      continue;
+    }
+    if (msg.createdBy === "user" || msg.createdBy === null) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function normalizeProvider(raw: string | null | undefined): string {
   const lower = (raw ?? "").trim().toLowerCase();
@@ -60,7 +81,7 @@ export function t3HomeDirectory(env: Host["env"], explicit?: string | null): str
   return join(homeDirectory(env), ".t3");
 }
 
-export function t3StateDbPath(t3Home: string): string {
+function t3StateDbPath(t3Home: string): string {
   return join(t3Home, "userdata", "statev2.sqlite");
 }
 
@@ -109,7 +130,7 @@ function parseIsoOrNull(raw: unknown): number | null {
     return null;
   }
   try {
-    return parseIso(raw.trim());
+    return parseIso(raw.trim().replaceAll("Z", "+00:00"));
   } catch {
     return null;
   }
@@ -165,7 +186,7 @@ export function lookupThreadBySessionId(t3Home: string, sessionId: string): stri
  * Scans local T3 read-only SQLite for active (non-archived, non-deleted) threads whose latest
  * run failed after `sinceEpochSec`. Covers Claude, Codex, and Antigravity runs uniformly.
  */
-export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number): ScannedT3Failure[] {
+export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number, host?: Host): ScannedT3Failure[] {
   const db = openT3DbReadOnly(t3Home);
   if (db === null) {
     return [];
@@ -173,7 +194,7 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number): Scanned
   try {
     const rows = db
       .query(
-        `SELECT t.thread_id, r.run_id, r.ordinal, r.provider, r.completed_at, ti.payload_json
+        `SELECT t.thread_id, r.run_id, r.provider, r.completed_at, ti.payload_json
          FROM orchestration_v2_projection_threads t
          JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
          LEFT JOIN orchestration_v2_projection_turn_items ti
@@ -192,7 +213,6 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number): Scanned
       .all() as {
       thread_id: string;
       run_id: string;
-      ordinal: number;
       provider: string;
       completed_at: string;
       payload_json: string | null;
@@ -222,13 +242,11 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number): Scanned
           // malformed item JSON; keep run with null details
         }
       }
-      // If a run had multiple error turn items, keep the latest non-empty failure payload.
       const existing = byRun.get(row.run_id);
       if (!existing || (message !== null && existing.message === null)) {
         byRun.set(row.run_id, {
           threadId: row.thread_id,
           runId: row.run_id,
-          ordinal: row.ordinal,
           provider: normalizeProvider(row.provider),
           completedAt,
           failureClass,
@@ -239,24 +257,22 @@ export function scanFailedT3Runs(t3Home: string, sinceEpochSec: number): Scanned
       }
     }
     return [...byRun.values()];
-  } catch {
+  } catch (error) {
+    if (host) {
+      const msg = error instanceof Error ? error.message : String(error);
+      host.stderr(`agent-pace resume: T3 SQLite scan skipped (${msg})\n`);
+    }
     return [];
   } finally {
     db.close();
   }
 }
 
-function buildEnv(host: Host): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(host.env)) {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-  return env;
-}
-
-function inspectViaSqlite(
+/**
+ * Fast read-only SQLite thread state check. Returns null when the DB is absent or does not contain
+ * the thread, signalling the caller to fall back to `t3 thread show` if needed.
+ */
+export function inspectViaSqlite(
   t3Home: string,
   threadId: string,
   failedAtSec: number,
@@ -271,7 +287,7 @@ function inspectViaSqlite(
       .query(`SELECT archived_at, deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ?1`)
       .get(threadId) as { archived_at: string | null; deleted_at: string | null } | null;
     if (thread === null) {
-      return null; // Not in local SQLite; let `t3 thread show` decide.
+      return null;
     }
     if (thread.archived_at !== null || thread.deleted_at !== null) {
       return { action: "skip", reason: "thread_archived_or_deleted" };
@@ -280,15 +296,14 @@ function inspectViaSqlite(
     const active = db
       .query(
         `SELECT status FROM orchestration_v2_projection_runs
-         WHERE thread_id = ?1 AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-         LIMIT 1`,
+         WHERE thread_id = ?1
+         ORDER BY ordinal DESC LIMIT 5`,
       )
-      .get(threadId) as { status: string } | null;
-    if (active !== null) {
+      .all(threadId) as { status: string }[];
+    if (active.some((r) => ACTIVE_RUN_STATUSES.has(r.status))) {
       return { action: "skip", reason: "thread_running" };
     }
 
-    // Check if the user posted any message in this thread after the error.
     const msgs = db
       .query(
         `SELECT created_at, payload_json FROM orchestration_v2_projection_messages
@@ -296,11 +311,7 @@ function inspectViaSqlite(
          ORDER BY created_at DESC LIMIT 20`,
       )
       .all(threadId) as { created_at: string; payload_json: string }[];
-    for (const msg of msgs) {
-      const createdAt = parseIsoOrNull(msg.created_at);
-      if (createdAt === null || createdAt <= failedAtSec + 1) {
-        continue;
-      }
+    const parsedMsgs: UserMessageCheck[] = msgs.map((msg) => {
       let createdBy: string | null = null;
       let text = "";
       try {
@@ -312,15 +323,12 @@ function inspectViaSqlite(
       } catch {
         // treat unreadable payload conservatively as user text
       }
-      if (isAutoResumeMessage(text)) {
-        continue;
-      }
-      if (createdBy === "user" || createdBy === null) {
-        return { action: "skip", reason: "user_posted_since_error" };
-      }
+      return { createdAt: parseIsoOrNull(msg.created_at), createdBy, text };
+    });
+    if (userPostedAfter(parsedMsgs, failedAtSec)) {
+      return { action: "skip", reason: "user_posted_since_error" };
     }
 
-    // Check if a newer run already started or completed after the failure.
     const latestRun = db
       .query(
         `SELECT run_id, status, requested_at FROM orchestration_v2_projection_runs
@@ -359,9 +367,9 @@ function inspectViaCli(
   if (explicitT3Home) {
     args.push("--base-dir", t3Home);
   }
-  args.push(threadId);
+  args.push("--", threadId);
   const result = Bun.spawnSync([t3Cli, ...args], {
-    env: buildEnv(host),
+    env: hostEnv(host),
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 15_000,
   });
@@ -387,7 +395,7 @@ function inspectViaCli(
       return { action: "skip", reason: "thread_archived_or_deleted" };
     }
     const status = typeof thread.status === "string" ? thread.status : "";
-    if (status === "running" || status === "queued" || status === "preparing" || status === "waiting") {
+    if (ACTIVE_RUN_STATUSES.has(status)) {
       return { action: "skip", reason: "thread_running" };
     }
     const latestRunId = typeof thread.latestRunId === "string" ? thread.latestRunId : null;
@@ -395,27 +403,27 @@ function inspectViaCli(
       return { action: "skip", reason: "thread_already_resumed" };
     }
   }
-  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-  for (const msg of messages) {
+  const rawMessages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  const parsedMsgs: UserMessageCheck[] = [];
+  for (const msg of rawMessages) {
     if (!isRecord(msg) || msg.role !== "user") {
       continue;
     }
-    const text = typeof msg.text === "string" ? msg.text : "";
-    if (isAutoResumeMessage(text)) {
-      continue;
-    }
-    const createdAt = parseIsoOrNull(msg.createdAt);
-    const createdBy = typeof msg.createdBy === "string" ? msg.createdBy : null;
-    if (createdAt !== null && createdAt > failedAtSec + 1 && (createdBy === "user" || createdBy === null)) {
-      return { action: "skip", reason: "user_posted_since_error" };
-    }
+    parsedMsgs.push({
+      createdAt: parseIsoOrNull(msg.createdAt),
+      createdBy: typeof msg.createdBy === "string" ? msg.createdBy : null,
+      text: typeof msg.text === "string" ? msg.text : "",
+    });
+  }
+  if (userPostedAfter(parsedMsgs, failedAtSec)) {
+    return { action: "skip", reason: "user_posted_since_error" };
   }
   return { action: "proceed" };
 }
 
 /**
- * Checks whether a queued T3 thread should still be resumed or skipped (e.g. user posted since error,
- * thread is already running, archived, deleted, or already resumed).
+ * Checks whether a queued T3 thread should still be resumed or skipped (e.g. user posted since
+ * error, thread is running, archived, deleted, or already resumed).
  */
 export function inspectT3ThreadState(
   t3Home: string,
@@ -456,9 +464,9 @@ export function sendT3Resume(
   if (explicitT3Home) {
     args.push("--base-dir", t3Home);
   }
-  args.push(threadId, message);
+  args.push("--", threadId, message);
   const result = Bun.spawnSync([t3Cli, ...args], {
-    env: buildEnv(host),
+    env: hostEnv(host),
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 30_000,
   });

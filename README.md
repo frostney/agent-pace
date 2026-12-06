@@ -4,7 +4,9 @@ agent-pace paces AI coding-agent work against your plan's usage windows. It read
 5-hour and 7-day windows and Codex's windows, projects each one at its reset, counts the banked
 resets on your account, and says how many more agent lanes the headroom supports. Once a
 window is at its limit, that headroom is the usage credits you bought, paced against what is
-left of them. It only advises: it never redeems a reset or buys credits.
+left of them. The pacing commands (`claude`, `codex`, `plan`, and `hub serve`) only advise and
+never redeem a reset or buy credits; the opt-in `agent-pace resume` subcommand drains a local
+queue of T3 Code threads stalled by limit or error endings.
 
 ```console
 $ agent-pace plan
@@ -533,15 +535,17 @@ agent-pace resume clear --all              # clear the queue
   (`resets 5pm (UTC)`, `resets 3:30pm (Europe/Berlin)`), dates for weekly limits (`resets Dec 10,
   2pm (UTC)`, `resets Aug 8`), and ISO timestamps — combined with `agent-pace`'s live window and
   hub pool state.
-- **Pacing and safety:** resumes are capped per drain (`--max-per-drain`, default 2) and staggered
-  (`--stagger`, default 30 s) so a burst of threads does not fire at once. Messages carry a
+- **Pacing and safety:** resumes are capped globally per drain (`--max-per-drain`, default 2),
+  staggered globally (`--stagger`, default 30 s), and additionally bounded by each provider's
+  live lane headroom so a burst of threads does not fire at once. Messages carry a
   `[agent-pace:auto-resume ...]` prefix before `Continue where you left off.` so prompt audits
   can tell them apart from user prompts. Threads where the user posted since the error, or that
   are running, archived, deleted, or already resumed, are skipped.
 - **Recovery actions:** transient network and provider errors retry with exponential backoff;
   client-version errors run `claude update` before resuming; OAuth expiries never loop resumes or
   write sign-in links into messages, writing a `0600` pending-auth file and invoking
-  `--auth-notify` once per provider until a fresh credential check succeeds.
+  `--auth-notify` once per provider until a fresh credential check recovers after the failure (or
+  a fallback timeout for providers without a credential probe).
 - **Providers and known gap:** `drain` reads T3 Code's `userdata/statev2.sqlite` in read-only mode
   so failed Codex and Antigravity runs are covered alongside Claude Code's `StopFailure` hook.
   Desktop-app and standalone CLI sessions without a T3 thread ID are recorded as unresumable in

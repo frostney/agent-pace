@@ -26,10 +26,12 @@
   target and note, and that it leads neither the alerts nor `plan` and binds the lanes only when
   every window is), the
   `<source>-pool-<window>.csv` and `<source>-pool-members` (with its blocked accounts) and
-  `<source>-pool-hub` files and
-  `agent-pace hub serve` with its help, errors and answer; on a machine without a hub nothing
-  changes, and `hub` is dispatched before the source parser so the sources' help and usage
-  errors stay as they were) and `tokens-<source>.json`, which the Python version
+  `<source>-pool-hub` files, `agent-pace hub serve` with its help, errors and answer, and
+  `agent-pace resume` (`enqueue`, `drain`, `status`, `clear`) with its help, errors, text, `--json`,
+  and state files (`resume-queue.json`, `resume-state.json`, `resume-history.jsonl`,
+  `pending-auth/<provider>.json`); on a machine without a hub nothing changes, and `hub` and
+  `resume` are dispatched before the source parser so the sources' help and usage errors stay as
+  they were, and `tokens-<source>.json`, which the Python version
   did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
   never use `toFixed`, `String(number)` or `JSON.stringify` for output. A change to any of these
   is a breaking change and needs its own release note.
@@ -37,14 +39,18 @@
   `agent-pace claude` without `--state` pointing at a scratch directory and a dummy
   `CLAUDE_CODE_OAUTH_TOKEN`, and no real `codex` on `PATH`. A run without `--state` appends to
   the user's history and calls the live usage endpoint with their login. Likewise no
-  `agent-pace hub serve` with the real key files or a real CLIProxyAPI, and no client run with a
-  real `settings.json` or `config.toml` that points at a hub.
-- agent-pace only reads. It never redeems or claims a reset or buys credits, its Claude calls
-  stay `GET`s of the usage endpoint and the prepaid balance, and the Codex exchange stays
-  `initialize`, `initialized`, `account/rateLimits/read`. `hub serve` makes only `GET`s
-  upstream (through CLIProxyAPI's `api-call`), keeps the management key on the hub (CLIProxyAPI
-  on 127.0.0.1 only, and it listens on 127.0.0.1 only), and never answers with a token, an email
-  address or an upstream body.
+  `agent-pace hub serve` with the real key files or a real CLIProxyAPI, no client run with a
+  real `settings.json` or `config.toml` that points at a hub, and no `agent-pace resume` against
+  the real `~/.t3`, real `t3` CLI, real `claude update`, or real `--auth-notify` command.
+- The pacing commands (`claude`, `codex`, `plan`, and `hub serve`) only read. They never redeem
+  or claim a reset or buy credits; Claude calls stay `GET`s of the usage endpoint and the prepaid
+  balance, and the Codex exchange stays `initialize`, `initialized`, `account/rateLimits/read`.
+  `hub serve` makes only `GET`s upstream (through CLIProxyAPI's `api-call`), keeps the management
+  key on the hub (CLIProxyAPI on 127.0.0.1 only, and it listens on 127.0.0.1 only), and never
+  answers with a token, an email address or an upstream body. `agent-pace resume drain` is the
+  only opt-in subcommand with side effects, strictly bounded to: sending resume prompts via local
+  `t3 thread send`, running `claude update` on client-version errors, and invoking a user-supplied
+  `--auth-notify` command with the path to a `0600` pending-auth file.
 
 ## Runtime / Commands
 
