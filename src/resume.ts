@@ -67,6 +67,7 @@ const HANDLED_RUN_TTL_S = 7 * 86400;
 const THREAD_BACKOFF_TTL_S = 3600;
 const AUTH_UNOBSERVED_WAIT_S = 300;
 const AUTH_RETRY_FALLBACK_S = 1800;
+const AUTH_NOTIFY_COOLDOWN_S = 6 * 3600;
 const HISTORY_LIMIT_BYTES = 5 * 1024 * 1024;
 
 export interface ResumeEntry {
@@ -100,6 +101,7 @@ interface ResumeState {
   lastSentAt: Record<string, number>;
   lastUpdateAt: number | null;
   lastUpdateOk: boolean;
+  lastAuthNotifiedAt: Record<string, number>;
   handledRuns: Record<string, number>;
   threadBackoff: Record<string, ThreadBackoffRecord>;
 }
@@ -129,6 +131,7 @@ const emptyState = (): ResumeState => ({
   lastSentAt: {},
   lastUpdateAt: null,
   lastUpdateOk: true,
+  lastAuthNotifiedAt: {},
   handledRuns: {},
   threadBackoff: {},
 });
@@ -290,12 +293,21 @@ function readState(stateDir: string): ResumeState {
         }
       }
     }
+    const lastAuthNotifiedAt: Record<string, number> = {};
+    if (isRecord(raw.lastAuthNotifiedAt)) {
+      for (const [k, v] of Object.entries(raw.lastAuthNotifiedAt)) {
+        if (typeof v === "number") {
+          lastAuthNotifiedAt[k] = v;
+        }
+      }
+    }
     return {
       lastScanAt: typeof raw.lastScanAt === "number" ? raw.lastScanAt : null,
       lastSentAtGlobal: typeof raw.lastSentAtGlobal === "number" ? raw.lastSentAtGlobal : null,
       lastSentAt,
       lastUpdateAt: typeof raw.lastUpdateAt === "number" ? raw.lastUpdateAt : null,
       lastUpdateOk: raw.lastUpdateOk !== false,
+      lastAuthNotifiedAt,
       handledRuns,
       threadBackoff,
     };
@@ -322,12 +334,19 @@ function writeState(stateDir: string, state: ResumeState, now: number): void {
   for (const [k, v] of Object.entries(state.lastSentAt)) {
     lastSentAt[k] = float(v);
   }
+  const lastAuthNotifiedAt: Record<string, Json> = {};
+  for (const [k, v] of Object.entries(state.lastAuthNotifiedAt)) {
+    if (now - v <= AUTH_NOTIFY_COOLDOWN_S) {
+      lastAuthNotifiedAt[k] = float(v);
+    }
+  }
   const payload: JsonObject = {
     lastScanAt: float(state.lastScanAt),
     lastSentAtGlobal: float(state.lastSentAtGlobal),
     lastSentAt,
     lastUpdateAt: float(state.lastUpdateAt),
     lastUpdateOk: state.lastUpdateOk,
+    lastAuthNotifiedAt,
     handledRuns,
     threadBackoff,
   };
@@ -801,6 +820,7 @@ function upsertEntry(
     candidate.category === "network" ||
     candidate.category === "client_version" ||
     candidate.category === "max_output_tokens" ||
+    candidate.category === "oauth_expired" ||
     (candidate.category === "rate_limit" && candidate.resetAt === null);
   if (prior && candidate.failedAt - prior.updatedAt <= THREAD_BACKOFF_TTL_S && usesBackoff) {
     if (prior.attempts >= candidate.maxAttempts) {
@@ -1183,7 +1203,8 @@ async function drainOnce(
       }
     }
 
-    // Promote awaiting_auth entries when credentials recover (or fallback timer for probe-less providers).
+    // Promote awaiting_auth entries when credentials recover (or fallback timer when probe has no observation).
+    const confirmedAuthRecovered = new Set<string>();
     for (const e of queue) {
       if (e.status !== "awaiting_auth") {
         continue;
@@ -1195,16 +1216,22 @@ async function drainOnce(
       const pending = readPendingAuth(opts.stateDir, e.provider);
       if (pace?.hasCredentialProbe && pace.observedAt !== null) {
         const freshAfterFail = pace.observedAt > e.failedAt + 5;
-        const confirmedRecovery =
-          pending?.authFailedObserved === true || now - e.failedAt >= AUTH_UNOBSERVED_WAIT_S;
+        const observedRecovery = pending?.authFailedObserved === true;
+        const confirmedRecovery = observedRecovery || now - e.failedAt >= AUTH_UNOBSERVED_WAIT_S;
         if (freshAfterFail && confirmedRecovery) {
           e.status = "queued";
           e.readyAt = now;
+          if (observedRecovery) {
+            confirmedAuthRecovered.add(e.provider);
+          }
         }
       } else if (now - e.failedAt >= AUTH_RETRY_FALLBACK_S) {
         e.status = "queued";
         e.readyAt = now;
       }
+    }
+    for (const provider of confirmedAuthRecovered) {
+      delete state.lastAuthNotifiedAt[provider];
     }
 
     const authBuckets = new Map<
@@ -1265,12 +1292,14 @@ async function drainOnce(
     for (const [provider, bucket] of authBuckets) {
       const existing = readPendingAuth(opts.stateDir, provider);
       const mergedThreads = [...new Set([...(existing?.threadIds ?? []), ...bucket.threads])];
+      const prevNotified = state.lastAuthNotifiedAt[provider];
+      const recentlyNotified = prevNotified !== undefined && now - prevNotified < AUTH_NOTIFY_COOLDOWN_S;
       const record: PendingAuthRecord = {
         provider,
         threadIds: mergedThreads,
         signInUrl: bucket.signInUrl ?? existing?.signInUrl ?? null,
         detectedAt: existing?.detectedAt ?? now,
-        notifiedAt: existing?.notifiedAt ?? null,
+        notifiedAt: existing?.notifiedAt ?? (recentlyNotified ? prevNotified : null),
         authFailedObserved: (existing?.authFailedObserved ?? false) || bucket.authFailed,
       };
       if (!opts.dryRun) {
@@ -1313,6 +1342,9 @@ async function drainOnce(
           rec.notifiedAt = nowNotified;
           writePendingAuth(opts.stateDir, rec);
         }
+        const st = readState(opts.stateDir);
+        st.lastAuthNotifiedAt[n.provider] = nowNotified;
+        writeState(opts.stateDir, st, nowNotified);
       });
       authNotified.push(n.provider);
       appendHistory(opts.stateDir, {
@@ -1898,17 +1930,30 @@ async function runClear(argv: readonly string[], prog: string, host: Host): Prom
     const count = queue.length - kept.length;
     writeQueue(stateDir, kept);
 
+    const state = readState(stateDir);
+    let stateChanged = false;
     for (const rec of listPendingAuth(stateDir)) {
       if (clearAll) {
         clearPendingAuth(stateDir, rec.provider);
+        delete state.lastAuthNotifiedAt[rec.provider];
+        stateChanged = true;
       } else if (threadId !== null && rec.threadIds.includes(threadId)) {
         const remainingThreads = rec.threadIds.filter((id) => id !== threadId);
         if (remainingThreads.length === 0) {
           clearPendingAuth(stateDir, rec.provider);
+          delete state.lastAuthNotifiedAt[rec.provider];
+          stateChanged = true;
         } else {
           writePendingAuth(stateDir, { ...rec, threadIds: remainingThreads });
         }
       }
+    }
+    if (clearAll) {
+      state.lastAuthNotifiedAt = {};
+      stateChanged = true;
+    }
+    if (stateChanged) {
+      writeState(stateDir, state, host.now());
     }
     return count;
   });

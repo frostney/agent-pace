@@ -3,7 +3,7 @@
 // `t3 thread show` / `t3 thread send` commands.
 
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { commandLine, type Host, homeDirectory, hostEnv } from "./host.ts";
 import { numberText } from "./python-format.ts";
@@ -87,6 +87,9 @@ function t3StateDbPath(t3Home: string): string {
 
 function isExecutableFile(path: string): boolean {
   try {
+    if (!statSync(path).isFile()) {
+      return false;
+    }
     accessSync(path, constants.X_OK);
     return true;
   } catch {

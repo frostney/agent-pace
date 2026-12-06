@@ -1648,6 +1648,91 @@ process.exit(1);
     expect(existsSync(agAuthFile)).toBe(false);
   });
 
+  test("repeated authentication_failed while usage endpoint answers normally caps attempts and notifies once (Round 3 CR-1)", async () => {
+    const t3Log = join(c.dir, "t3.log");
+    const t3Cli = makeStubT3(c.dir, t3Log);
+    const t3Home = join(c.dir, "t3home");
+    mkdirSync(t3Home, { recursive: true });
+
+    const notifyCount = join(c.dir, "notify-count.log");
+    const notifyCmd = join(c.dir, "bin", "notify-once");
+    writeFileSync(
+      notifyCmd,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
+`,
+    );
+    chmodSync(notifyCmd, 0o755);
+
+    // Claude usage endpoint answers normally (e.g. account_on_hold / hub pool), yet turn keeps failing auth.
+    let totalSent = 0;
+    let totalNotified = 0;
+    let sawExhausted = false;
+    for (let cycle = 0; cycle < 4; cycle++) {
+      const enq = await runResume(c, [
+        "enqueue",
+        "--no-stdin",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--thread",
+        "t-auth-loop",
+        "--provider",
+        "claude",
+        "--error",
+        "authentication_failed",
+        "--max-attempts",
+        "2",
+        "--json",
+      ]);
+      const enqJson = JSON.parse(enq.out);
+      if (enqJson.action === "exhausted") {
+        sawExhausted = true;
+        break;
+      }
+      const d1 = await runResume(c, [
+        "drain",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--t3-cli",
+        t3Cli,
+        "--auth-notify",
+        notifyCmd,
+        "--no-scan-t3",
+        "--stagger",
+        "0",
+        "--json",
+      ]);
+      totalNotified += JSON.parse(d1.out).auth_notified.length;
+      c.clock += 310;
+      const d2 = await runResume(c, [
+        "drain",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--t3-cli",
+        t3Cli,
+        "--auth-notify",
+        notifyCmd,
+        "--no-scan-t3",
+        "--stagger",
+        "0",
+        "--json",
+      ]);
+      totalSent += JSON.parse(d2.out).sent.length;
+      c.clock += 10;
+    }
+    expect(sawExhausted).toBe(true);
+    expect(totalSent).toBe(2);
+    expect(totalNotified).toBe(1);
+    expect(readFileSync(notifyCount, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
   test("argument validation, usage errors, and existing help parity", async () => {
     const [out] = await c.runPace("--help");
     expect(out).not.toContain("resume");
