@@ -47,7 +47,6 @@ import {
   inspectViaSqlite,
   lookupThreadBySessionId,
   normalizeProvider,
-  readT3AutoResumeEnabled,
   resolveT3Cli,
   scanFailedT3Runs,
   sendT3Resume,
@@ -69,7 +68,6 @@ const THREAD_BACKOFF_TTL_S = 3600;
 const AUTH_UNOBSERVED_WAIT_S = 300;
 const AUTH_RETRY_FALLBACK_S = 1800;
 const AUTH_NOTIFY_COOLDOWN_S = 6 * 3600;
-const T3_ARM_GRACE_S = 30;
 const HISTORY_LIMIT_BYTES = 5 * 1024 * 1024;
 
 export interface ResumeEntry {
@@ -1094,54 +1092,13 @@ async function drainOnce(
       } else {
         const since = opts.scanSince ?? snapshotState.lastScanAt ?? now;
         const failures = scanFailedT3Runs(opts.t3Home, since, host);
-        const t3AutoResumeEnabled = readT3AutoResumeEnabled(opts.t3Home);
         let maxCompleted = since;
-        let heldForT3Arm: number | null = null;
         for (const f of failures) {
-          if (snapshotState.handledRuns[f.runId] !== undefined) {
-            if (f.completedAt > maxCompleted) {
-              maxCompleted = f.completedAt;
-            }
-            continue;
-          }
-          if (f.settled) {
-            snapshotState.handledRuns[f.runId] = now;
-            if (f.completedAt > maxCompleted) {
-              maxCompleted = f.completedAt;
-            }
-            continue;
-          }
-          if (f.limitRecoveryArmed) {
-            // T3 Code's built-in UsageLimitRecoveryWorker already owns this run.
-            snapshotState.handledRuns[f.runId] = now;
-            if (!opts.dryRun) {
-              appendHistory(opts.stateDir, {
-                time: isoUtc(now),
-                action: "skipped",
-                reason: "t3_limit_recovery_armed",
-                threadId: f.threadId,
-                runId: f.runId,
-                provider: f.provider,
-              });
-            }
-            if (f.completedAt > maxCompleted) {
-              maxCompleted = f.completedAt;
-            }
-            continue;
-          }
-          if (
-            t3AutoResumeEnabled &&
-            f.failureClass === "usage_limit" &&
-            f.resetAt !== null &&
-            f.resetAt > f.completedAt &&
-            now < f.completedAt + T3_ARM_GRACE_S
-          ) {
-            // Give T3 Code's 5-second UsageLimitRecoveryWorker loop time to arm limitRecovery first.
-            heldForT3Arm = heldForT3Arm === null ? f.completedAt : Math.min(heldForT3Arm, f.completedAt);
-            continue;
-          }
           if (f.completedAt > maxCompleted) {
             maxCompleted = f.completedAt;
+          }
+          if (snapshotState.handledRuns[f.runId] !== undefined) {
+            continue;
           }
           const category = classifyFailure({
             error: f.failureClass,
@@ -1149,6 +1106,20 @@ async function drainOnce(
             details: f.message,
             failureClass: f.failureClass,
           });
+          if (f.settled || f.limitRecoveryArmed) {
+            snapshotState.handledRuns[f.runId] = now;
+            if (!opts.dryRun) {
+              appendHistory(opts.stateDir, {
+                time: isoUtc(now),
+                action: "skipped",
+                reason: f.settled ? "thread_settled" : "t3_limit_recovery_armed",
+                threadId: f.threadId,
+                provider: f.provider,
+                category,
+              });
+            }
+            continue;
+          }
           if (category === "non_retryable") {
             snapshotState.handledRuns[f.runId] = now;
             continue;
@@ -1188,8 +1159,7 @@ async function drainOnce(
             scanned++;
           }
         }
-        const advanced = Math.max(snapshotState.lastScanAt ?? 0, maxCompleted);
-        snapshotState.lastScanAt = heldForT3Arm !== null ? Math.min(advanced, heldForT3Arm - 1) : advanced;
+        snapshotState.lastScanAt = Math.max(snapshotState.lastScanAt ?? 0, maxCompleted);
       }
       if (!opts.dryRun) {
         writeQueue(opts.stateDir, snapshotQueue);

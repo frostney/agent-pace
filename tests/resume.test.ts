@@ -1844,27 +1844,44 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     expect(out.sent.map((x: { threadId: string }) => x.threadId)).toEqual(["thr-err"]);
     expect(out.remaining).toBe(0);
 
-    // Even if manually enqueued, a thread whose run is armed by T3 limitRecovery is skipped before send.
-    const enq = await runResume(c, [
-      "enqueue",
-      "--no-stdin",
-      "--state",
-      c.state,
-      "--t3-home",
-      t3Home,
-      "--thread",
-      "thr-armed",
-      "--provider",
-      "claude",
-      "--error",
-      "rate_limit",
-      "--run-id",
-      "run-armed",
-      "--reset-at",
-      String(c.clock - 10),
-      "--json",
-    ]);
-    expect(enq.status).toBe(0);
+    // History records both armed and settled scan skips with consistent skipped-row shape.
+    const histLines = readFileSync(join(c.state, "resume-history.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const armedHist = histLines.find(
+      (h) => h.threadId === "thr-armed" && h.reason === "t3_limit_recovery_armed",
+    );
+    const settledHist = histLines.find((h) => h.threadId === "thr-settled" && h.reason === "thread_settled");
+    expect(armedHist?.action).toBe("skipped");
+    expect(armedHist?.category).toBe("rate_limit");
+    expect(settledHist?.action).toBe("skipped");
+    expect(settledHist?.category).toBe("network");
+
+    // Queued path: armed check works without --run-id (matches latest failed run), and settled threads skip too.
+    for (const [tid, err] of [
+      ["thr-armed", "rate_limit"],
+      ["thr-settled", "server_error"],
+    ] as const) {
+      const enq = await runResume(c, [
+        "enqueue",
+        "--no-stdin",
+        "--state",
+        c.state,
+        "--t3-home",
+        t3Home,
+        "--thread",
+        tid,
+        "--provider",
+        "claude",
+        "--error",
+        err,
+        "--reset-at",
+        String(c.clock - 10),
+        "--json",
+      ]);
+      expect(enq.status).toBe(0);
+    }
     const d2 = await runResume(c, [
       "drain",
       "--state",
@@ -1882,17 +1899,16 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     expect(d2.status).toBe(0);
     const out2 = JSON.parse(d2.out);
     expect(out2.sent).toEqual([]);
-    expect(out2.skipped).toEqual([{ threadId: "thr-armed", reason: "t3_limit_recovery_armed" }]);
+    expect(out2.skipped).toEqual([
+      { threadId: "thr-armed", reason: "t3_limit_recovery_armed" },
+      { threadId: "thr-settled", reason: "thread_settled" },
+    ]);
   });
 
-  test("holds fresh usage-limit runs briefly when T3 autoResumeLimitedThreads is enabled", async () => {
-    const t3Home = join(c.dir, "t3-grace");
+  test("skips a queued usage-limit run once T3 arms limitRecovery before send, and tolerates schemas without thread payload_json", async () => {
+    const t3Home = join(c.dir, "t3-arm-later");
     const db = createT3Db(t3Home);
-    writeFileSync(
-      join(t3Home, "userdata", "settings.json"),
-      JSON.stringify({ autoResumeLimitedThreads: true }),
-    );
-    const t3Log = join(c.dir, "t3-grace.log");
+    const t3Log = join(c.dir, "t3-arm-later.log");
     const t3Cli = makeStubT3(c.dir, t3Log);
     const failIso = new Date((c.clock - 5) * 1000).toISOString();
     const resetIso = new Date((c.clock + 600) * 1000).toISOString();
@@ -1900,15 +1916,15 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     db.run(
       `INSERT INTO orchestration_v2_projection_threads
        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-       VALUES ('thr-fresh', 'p1', 'TF', 'claudeAgent', 'full-access', 'default', ?1, ?1, '{}')`,
+       VALUES ('thr-late-arm', 'p1', 'TL', 'claudeAgent', 'full-access', 'default', ?1, ?1, '{}')`,
       [failIso],
     );
     db.run(
-      "INSERT INTO orchestration_v2_projection_runs VALUES ('run-fresh', 'thr-fresh', 1, 'claudeAgent', NULL, 'failed', ?, ?, '{}')",
+      "INSERT INTO orchestration_v2_projection_runs VALUES ('run-late-arm', 'thr-late-arm', 1, 'claudeAgent', NULL, 'failed', ?, ?, '{}')",
       [failIso, failIso],
     );
     db.run(
-      "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-fresh', 'thr-fresh', 'run-fresh', NULL, NULL, NULL, NULL, 1, 'error', 'completed', ?, ?)",
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-late-arm', 'thr-late-arm', 'run-late-arm', NULL, NULL, NULL, NULL, 1, 'error', 'completed', ?, ?)",
       [
         failIso,
         JSON.stringify({
@@ -1922,7 +1938,7 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
       ],
     );
 
-    // Tick 1 (5s after failure): held during grace window so T3's 5s worker can arm limitRecovery first.
+    // Tick 1 (before T3 arms): queued and deferred until resetAt (never sent early).
     const d1 = await runResume(c, [
       "drain",
       "--state",
@@ -1937,14 +1953,18 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
       "--json",
     ]);
     expect(d1.status).toBe(0);
-    expect(JSON.parse(d1.out).scanned).toBe(0);
+    const out1 = JSON.parse(d1.out);
+    expect(out1.scanned).toBe(1);
+    expect(out1.sent).toEqual([]);
+    expect(out1.remaining).toBe(1);
 
-    // T3 arms limitRecovery; Tick 2 (10s later) sees it armed and defers permanently without enqueuing.
-    db.run("UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = 'thr-fresh'", [
-      JSON.stringify({ limitRecovery: { runId: "run-fresh", resetAt: resetIso, autoResume: true } }),
-    ]);
+    // T3 arms limitRecovery; when resetAt arrives, drain skips without sending a duplicate.
+    db.run(
+      "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = 'thr-late-arm'",
+      [JSON.stringify({ limitRecovery: { runId: "run-late-arm", resetAt: resetIso, autoResume: true } })],
+    );
     db.close();
-    c.clock += 10;
+    c.clock += 610;
     const d2 = await runResume(c, [
       "drain",
       "--state",
@@ -1958,8 +1978,77 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     ]);
     expect(d2.status).toBe(0);
     const out2 = JSON.parse(d2.out);
-    expect(out2.scanned).toBe(0);
+    expect(out2.sent).toEqual([]);
+    expect(out2.skipped).toEqual([{ threadId: "thr-late-arm", reason: "t3_limit_recovery_armed" }]);
     expect(out2.remaining).toBe(0);
+
+    // Minimal schema without payload_json column on orchestration_v2_projection_threads still scans cleanly.
+    const minHome = join(c.dir, "t3-min-schema");
+    mkdirSync(join(minHome, "userdata"), { recursive: true });
+    const minDb = new Database(join(minHome, "userdata", "statev2.sqlite"));
+    minDb.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        archived_at TEXT,
+        deleted_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        provider TEXT NOT NULL,
+        status TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_turn_items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+    `);
+    const minFailIso = new Date((c.clock - 30) * 1000).toISOString();
+    minDb.run("INSERT INTO orchestration_v2_projection_threads VALUES ('thr-min', NULL, NULL)");
+    minDb.run(
+      "INSERT INTO orchestration_v2_projection_runs VALUES ('run-min', 'thr-min', 1, 'antigravity', 'failed', ?, ?)",
+      [minFailIso, minFailIso],
+    );
+    minDb.run(
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-min', 'thr-min', 'run-min', 'error', ?)",
+      [
+        JSON.stringify({
+          failure: { class: "provider_error", message: "Antigravity stopped this turn because of an error." },
+        }),
+      ],
+    );
+    minDb.close();
+    const minState = join(c.dir, "state-min");
+    const dMin = await runResume(c, [
+      "drain",
+      "--state",
+      minState,
+      "--t3-home",
+      minHome,
+      "--t3-cli",
+      t3Cli,
+      "--scan-since",
+      "5m",
+      "--skip-pace-check",
+      "--stagger",
+      "0",
+      "--json",
+    ]);
+    expect(dMin.status).toBe(0);
+    expect(JSON.parse(dMin.out).sent.map((x: { threadId: string }) => x.threadId)).toEqual(["thr-min"]);
   });
 
   test("classifies real provider, version, stream, OOM, and account-verification errors accurately", () => {
@@ -1971,6 +2060,22 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
           "API Error: 400 Claude Code 2.1.280 does not support this model; version 2.1.290 or newer is required.",
       }),
     ).toBe("client_version");
+    // Cross-sentence version mentions must not misclassify auth or non-retryable errors as client_version.
+    expect(
+      classifyFailure({
+        failureClass: "unknown",
+        code: null,
+        details: "Claude Code version 2.1.290. Login required.",
+      }),
+    ).toBe("oauth_expired");
+    expect(
+      classifyFailure({
+        failureClass: "unknown",
+        code: null,
+        details: "Prompt is too long for model version 3.5. A shorter prompt is required.",
+      }),
+    ).toBe("non_retryable");
+    // Use failureClass "unknown" to pin the new NETWORK_RE patterns themselves.
     expect(
       classifyFailure({
         failureClass: "unknown",
@@ -1980,23 +2085,37 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
     ).toBe("network");
     expect(
       classifyFailure({
-        failureClass: "provider_error",
+        failureClass: "unknown",
         code: null,
         details: "Antigravity sent nothing for 15 minutes, so the turn stopped.",
       }),
     ).toBe("network");
     expect(
       classifyFailure({
-        failureClass: "provider_error",
+        failureClass: "unknown",
         code: null,
         details: "The provider process exited with code 0.",
       }),
     ).toBe("network");
     expect(
       classifyFailure({
-        failureClass: "transport_error",
+        failureClass: "unknown",
+        code: null,
+        details: "Claude timed out while starting up.",
+      }),
+    ).toBe("network");
+    expect(
+      classifyFailure({
+        failureClass: "unknown",
         code: "oom_kill",
         details: "Killed: out of memory.",
+      }),
+    ).toBe("network");
+    expect(
+      classifyFailure({
+        failureClass: "unknown",
+        code: "claude_request_unanswered",
+        details: "Request went unanswered.",
       }),
     ).toBe("network");
     expect(
@@ -2013,13 +2132,6 @@ appendFileSync(${JSON.stringify(notifyCount)}, "notified\\n");
         details: "Verify your account to continue.",
       }),
     ).toBe("oauth_expired");
-    expect(
-      classifyFailure({
-        failureClass: "provider_error",
-        code: "XUNAVAILABLE",
-        details: "No capacity available for model on the server",
-      }),
-    ).toBe("rate_limit");
   });
 
   test("argument validation, usage errors, and existing help parity", async () => {

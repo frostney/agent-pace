@@ -3,7 +3,7 @@
 // `t3 thread show` / `t3 thread send` commands.
 
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { commandLine, type Host, homeDirectory, hostEnv } from "./host.ts";
 import { numberText } from "./python-format.ts";
@@ -89,41 +89,26 @@ function t3StateDbPath(t3Home: string): string {
   return join(t3Home, "userdata", "statev2.sqlite");
 }
 
-function t3SettingsPath(t3Home: string): string {
-  return join(t3Home, "userdata", "settings.json");
-}
-
-/**
- * Returns true when T3 Code's own `autoResumeLimitedThreads` recovery worker is enabled in
- * `userdata/settings.json`. Read-only; missing or malformed settings default to false.
- */
-export function readT3AutoResumeEnabled(t3Home: string): boolean {
-  const path = t3SettingsPath(t3Home);
-  if (!existsSync(path)) {
-    return false;
-  }
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return isRecord(parsed) && parsed.autoResumeLimitedThreads === true;
-  } catch {
-    return false;
-  }
-}
-
 interface ThreadPayloadInfo {
   readonly settledOverride: string | null;
   readonly limitRecoveryRunId: string | null;
   readonly limitRecoveryAutoResume: boolean;
 }
 
+const NO_THREAD_PAYLOAD: ThreadPayloadInfo = {
+  settledOverride: null,
+  limitRecoveryRunId: null,
+  limitRecoveryAutoResume: false,
+};
+
 function parseThreadPayload(raw: string | null | undefined): ThreadPayloadInfo {
   if (!raw) {
-    return { settledOverride: null, limitRecoveryRunId: null, limitRecoveryAutoResume: false };
+    return NO_THREAD_PAYLOAD;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) {
-      return { settledOverride: null, limitRecoveryRunId: null, limitRecoveryAutoResume: false };
+      return NO_THREAD_PAYLOAD;
     }
     const settledOverride = typeof parsed.settledOverride === "string" ? parsed.settledOverride : null;
     const rec = isRecord(parsed.limitRecovery) ? parsed.limitRecovery : null;
@@ -131,7 +116,7 @@ function parseThreadPayload(raw: string | null | undefined): ThreadPayloadInfo {
     const limitRecoveryAutoResume = rec !== null && rec.autoResume === true;
     return { settledOverride, limitRecoveryRunId, limitRecoveryAutoResume };
   } catch {
-    return { settledOverride: null, limitRecoveryRunId: null, limitRecoveryAutoResume: false };
+    return NO_THREAD_PAYLOAD;
   }
 }
 
@@ -498,11 +483,24 @@ function inspectViaCli(
     if (thread.archived === true) {
       return { action: "skip", reason: "thread_archived_or_deleted" };
     }
+    if (thread.settledOverride === "settled") {
+      return { action: "skip", reason: "thread_settled" };
+    }
     const status = typeof thread.status === "string" ? thread.status : "";
     if (ACTIVE_RUN_STATUSES.has(status)) {
       return { action: "skip", reason: "thread_running" };
     }
     const latestRunId = typeof thread.latestRunId === "string" ? thread.latestRunId : null;
+    const rec = isRecord(thread.limitRecovery) ? thread.limitRecovery : null;
+    if (
+      rec !== null &&
+      rec.autoResume === true &&
+      typeof rec.runId === "string" &&
+      status === "failed" &&
+      (runId === null ? latestRunId === rec.runId : runId === rec.runId)
+    ) {
+      return { action: "skip", reason: "t3_limit_recovery_armed" };
+    }
     if (runId !== null && latestRunId !== null && latestRunId !== runId && status !== "failed") {
       return { action: "skip", reason: "thread_already_resumed" };
     }

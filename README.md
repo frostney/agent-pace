@@ -554,13 +554,13 @@ Wire Claude Code's `StopFailure` hook in `~/.claude/settings.json`:
 Schedule `agent-pace resume drain` every minute via a systemd user timer (Linux), a launchd
 agent (macOS), cron, or `agent-pace resume drain --watch`.
 - **Deferring to T3 Code's built-in usage-limit recovery:** when T3 Code's own
-  `autoResumeLimitedThreads` worker has armed `limitRecovery` on a failed run (or is within a
-  30-second arming grace window for a `usage_limit` run with a parsed `resetAt`), `agent-pace
-  resume drain` skips that run instead of duplicating or racing T3's recovery. Threads explicitly
-  marked settled (`settledOverride: "settled"`) are also skipped. `agent-pace resume` focuses on
-  what T3's usage-limit worker does not cover: transient provider/transport errors across Claude,
-  Codex, and Antigravity, client-version updates (`claude update`), OAuth/account verification
-  handoffs, and unarmed usage-limit fallbacks.
+  `autoResumeLimitedThreads` worker has armed `limitRecovery` on a failed run, `agent-pace
+  resume drain` skips that run (both during SQLite scans and immediately before sending) instead
+  of duplicating or racing T3's recovery. Threads explicitly marked settled
+  (`settledOverride: "settled"`) are also skipped. `agent-pace resume` focuses on what T3's
+  usage-limit worker does not cover: transient provider/transport errors across Claude, Codex,
+  and Antigravity, client-version updates (`claude update`), OAuth/account verification handoffs,
+  and unarmed usage-limit fallbacks.
 - **First-run baseline:** when `drain` runs for the first time with no `resume-state.json` and
   no `--scan-since`, it records the current time as the T3 SQLite scan watermark so older
   historical failures are not woken up. Pass `--scan-since 1h` (or an ISO timestamp/date) to
@@ -575,7 +575,8 @@ agent (macOS), cron, or `agent-pace resume drain --watch`.
   live lane headroom so a burst of threads does not fire at once. Messages carry a
   `[agent-pace:auto-resume ...]` prefix before `Continue where you left off.` so prompt audits
   can tell them apart from user prompts. Threads where the user posted since the error, or that
-  are running, archived, deleted, or already resumed, are skipped.
+  are running, archived, deleted, explicitly settled, already resumed, or already armed by T3
+  `limitRecovery`, are skipped.
 - **Recovery actions:** transient network and provider errors retry with exponential backoff;
   client-version errors run `claude update` before resuming (and defer through cooldown if the
   update fails); OAuth expiries never loop resumes or write sign-in links into messages, writing

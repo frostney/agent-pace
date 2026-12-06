@@ -49,7 +49,7 @@ export function isAutoResumeMessage(text: string): boolean {
 }
 
 const CLIENT_VERSION_RE =
-  /\b(?:version_too_old|claude\s+update|update\s+claude(?:\s+code)?|upgrade\s+claude(?:\s+code)?|version\b[^\n]{0,80}\b(?:too\s+old|no\s+longer\s+supported|unsupported|required|outdated)|outdated\s+(?:client|cli|version)|minimum\s+(?:required\s+)?version)\b/i;
+  /\b(?:version_too_old|claude\s+update|update\s+claude(?:\s+code)?|upgrade\s+claude(?:\s+code)?|version\b(?:[^.\n]|\.(?=\d)){0,80}\b(?:too\s+old|no\s+longer\s+supported|unsupported|required|outdated)|outdated\s+(?:client|cli|version)|minimum\s+(?:required\s+)?version)\b/i;
 
 const OAUTH_EXPIRED_RE =
   /\b(?:authentication_failed|authentication_error|oauth_org_not_allowed|account_on_hold|verification_required|validation_required|cloud_credential_error|auth_error|session_stale_relogin|verify\s+your\s+(?:google\s+)?account|oauth\s+token\b[^.\n]{0,40}\bexpired|token\s+(?:has\s+)?expired|invalid_grant|re-?authenticate|login\s+required|not\s+signed\s+in|unauthorized|http\s+401|\b401\b)\b/i;
@@ -88,8 +88,7 @@ export function classifyFailure(input: {
     err === "account_on_hold" ||
     err === "verification_required" ||
     err === "cloud_credential_error" ||
-    cls === "auth_error" ||
-    code === "VALIDATION_REQUIRED"
+    cls === "auth_error"
   ) {
     return "oauth_expired";
   }
