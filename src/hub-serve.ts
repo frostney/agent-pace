@@ -7,19 +7,24 @@
 // clients that send the hub's access key, the key their Claude Code and Codex already send. It
 // only reads: one GET per account to the usage endpoint each provider's own client reads (and
 // for Codex, its list of banked resets), cached for a minute, and an account that answered 429
-// is left alone as long as it asked. It answers with each account's windows and banked resets
-// and never with a token, an email address or an upstream body.
+// is left alone as long as it asked. It answers with each account's windows, its models' own
+// weekly windows and its banked resets (by kind too), and never with a token, an email address
+// or an upstream body.
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   CLAUDE_CLI_FALLBACK,
+  CLAUDE_RESET_KINDS,
+  type ClaudeResetGroup,
+  type ClaudeResetKind,
   claudeBanked,
   claudeCliVersion,
   claudeLimits,
   claudeModels,
   claudeResetGrant,
+  claudeResetGroups,
   claudeUsageHeaders,
   claudeWindows,
   type ModelUsage,
@@ -180,6 +185,8 @@ interface AccountRead {
   readonly models: ModelUsage[] | null;
   readonly plan: string | null;
   readonly grant?: ReturnType<typeof claudeResetGrant>;
+  /** Claude only: the banked resets by kind, as Claude Code offers them; null for Codex or when unknown. */
+  readonly resetGroups: ClaudeResetGroup[] | null;
 }
 
 type ReadResult = AccountRead | ReadFailure;
@@ -220,6 +227,7 @@ async function readClaudeAccount(
       models: claudeModels(got.data, host.now()),
       plan: null,
       grant: claudeResetGrant(got.data, host.now()),
+      resetGroups: claudeResetGroups(got.data, host.now()),
     };
   } catch {
     return UNREADABLE;
@@ -272,12 +280,26 @@ async function readCodexAccount(
     limits: null,
     banked,
     models: null,
+    resetGroups: null,
     plan: usage.plan ?? (typeof tokenPlan === "string" && tokenPlan ? tokenPlan : null),
   };
 }
 
 function windowJson(w: UsageWindow): JsonObject {
   return { name: w.name, used: float(w.used), resets_at: float(w.resetsAt), length_s: w.lengthS };
+}
+
+function resetKindsJson(groups: readonly ClaudeResetGroup[] | null): Json {
+  return groups === null
+    ? null
+    : groups.map((g) => ({
+        kind: g.kind,
+        count: g.count,
+        usable: g.next !== null,
+        expires_at: float(g.expiresAt),
+        clears: g.clears,
+        gives_back_weekly: g.givesBackWeekly,
+      }));
 }
 
 function modelsJson(models: readonly ModelUsage[] | null): Json {
@@ -474,7 +496,10 @@ class AccountMemory {
     }
     // a window that has reset since is no longer running
     const windows = kept.read.windows.filter((w) => w.resetsAt > now);
-    return { read: { ...kept.read, windows }, at: kept.at, detail: failed.detail, failure: failed };
+    const models =
+      kept.read.models?.map((m) => (m.window && m.window.resetsAt <= now ? { ...m, window: null } : m)) ??
+      null;
+    return { read: { ...kept.read, windows, models }, at: kept.at, detail: failed.detail, failure: failed };
   }
 }
 
@@ -645,6 +670,7 @@ async function readProvider(
         limits: null,
         banked: null,
         models: null,
+        reset_kinds: null,
       });
       if (file.disabled === true) {
         return left("disabled", null);
@@ -678,6 +704,7 @@ async function readProvider(
         limits: got.read.limits,
         banked: bankedJson(got.read.banked),
         models: modelsJson(got.read.models),
+        reset_kinds: resetKindsJson(got.read.resetGroups),
       };
     }),
   );
@@ -741,6 +768,13 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
     const revision = request.headers.get("x-auth-revision");
     if (!index || revision === null || !/^[0-9a-f]{64}$/.test(revision)) {
       return answer(400, { error: "an account and its credential revision are required" });
+    }
+    // a kind names the reset to check as Claude Code's /limit-reset offers it; without one, the
+    // grant Claude has next in line, if it clears a shared window (as before 8.2)
+    const kindParam = url.searchParams.get("kind");
+    const kind = CLAUDE_RESET_KINDS.find((k) => k === kindParam);
+    if (kindParam !== null && kind === undefined) {
+      return answer(400, { error: `kind must be one of ${CLAUDE_RESET_KINDS.join(", ")}` });
     }
     const key = claudeAccountKey(index, revision);
     const reservation = request.headers.get("x-reset-reservation");
@@ -806,7 +840,7 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
     if (!memory.stillCurrent(key, got, host.monotonic())) {
       return changed();
     }
-    const current = got.read.grant;
+    const current = kind === undefined ? got.read.grant : kindGrant(got.read.resetGroups, kind);
     const grant =
       current && (current.expires_at === null || current.expires_at > host.now()) ? current : null;
     if (request.method === "POST") {
@@ -859,6 +893,12 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
       return answer(failure.status, { error: failure.message });
     }
   };
+}
+
+/** The grant a reset of this kind spends now, with its kind and what it gives back. */
+function kindGrant(groups: readonly ClaudeResetGroup[] | null, kind: ClaudeResetKind) {
+  const group = groups?.find((g) => g.kind === kind);
+  return group?.next ? { ...group.next, kind, gives_back_weekly: group.givesBackWeekly } : null;
 }
 
 const HUB_USAGE = (prog: string) =>
