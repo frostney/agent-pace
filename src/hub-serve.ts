@@ -769,13 +769,6 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
     if (!index || revision === null || !/^[0-9a-f]{64}$/.test(revision)) {
       return answer(400, { error: "an account and its credential revision are required" });
     }
-    // a kind names the reset to check as Claude Code's /limit-reset offers it; without one, the
-    // grant Claude has next in line, if it clears a shared window (as before 8.2)
-    const kindParam = url.searchParams.get("kind");
-    const kind = CLAUDE_RESET_KINDS.find((k) => k === kindParam);
-    if (kindParam !== null && kind === undefined) {
-      return answer(400, { error: `kind must be one of ${CLAUDE_RESET_KINDS.join(", ")}` });
-    }
     const key = claudeAccountKey(index, revision);
     const reservation = request.headers.get("x-reset-reservation");
     if (request.method === "DELETE") {
@@ -783,6 +776,13 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
       memory.finishReset(key, reservation);
       cache.delete("claude");
       return answer(200, { released: true });
+    }
+    // a kind names the reset to check as Claude Code's /limit-reset offers it; without one, the
+    // grant Claude has next in line, if it clears a shared window
+    const kindParam = url.searchParams.get("kind");
+    const kind = CLAUDE_RESET_KINDS.find((k) => k === kindParam);
+    if (kindParam !== null && kind === undefined) {
+      return answer(400, { error: `kind must be one of ${CLAUDE_RESET_KINDS.join(", ")}` });
     }
     let requestedGrant: string | null = null;
     if (request.method === "POST") {

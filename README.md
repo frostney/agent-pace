@@ -502,7 +502,8 @@ under `/agent-pace`. Its options:
   With `&kind=session`, `weekly`, `fable` or `full`, the check names the grant a reset of that
   kind spends now, as Claude Code's /limit-reset picks it (the first grant of the kind Claude
   marks usable), with its `kind` and `gives_back_weekly`, and POST reserves only that grant.
-  Without `kind`, it names the grant Claude puts next in line. The service logs the upstream status and which path started the read.
+  Without `kind`, it names the grant Claude puts next in line if it clears `5h` or `7d`. The
+  service logs the upstream status and which path started the read.
 - **Answer:** `{"version": 1, "provider", "observed_at", "accounts": [...]}`, each account with
   `label`, `plan`, `weight`, `cooling_down`, `cooling_until` (when CLIProxyAPI routes to the
   account again, its `next_retry_after`; null when it is not cooling down or does not say),
@@ -527,9 +528,11 @@ under `/agent-pace`. Its options:
   groups the banked resets as Claude Code's /limit-reset offers them, in its order: `session`
   (5-hour), `weekly`, `fable` (a reset that gives what Fable used back to the weekly limit,
   `gives_back_weekly`) and `full`. Each kind has `count`, `usable` (Claude marks one usable
-  now), `expires_at` (its first to expire; null when none does), `clears` and
-  `gives_back_weekly`. It is empty for a plan with no resets, and null for Codex, for an account
-  not read and when Claude does not say. With the header `X-Agent-Pace-Hub: 1`.
+  now), `expires_at` (its first to expire that has not; null when none does), `clears` and
+  `gives_back_weekly`; a reset that clears no window agent-pace can name is left out. It is
+  empty for a plan with no resets, and null for Codex, for an account not read and when Claude
+  does not say (no reset block, or one that leaves the resets unknown, when `banked` is null
+  too). With the header `X-Agent-Pace-Hub: 1`.
   The `label` is the note the credential has on the hub (unless it looks like an email
   address), else the provider and its place in the hub's list ("claude 2"), which moves when an
   account is added: set a note for a lasting name. No token, email address or upstream body is

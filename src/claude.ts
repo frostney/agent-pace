@@ -111,6 +111,12 @@ export const CLAUDE_WINDOWS = [
   { key: "seven_day", name: "7d", lengthS: 7 * 86400 },
 ] as const;
 
+/**
+ * The keys Claude names a model's own weekly window by in a reset grant's `clears`, and the
+ * model each is for, as Claude Code labels them ("Fable limit" for seven_day_overage_included).
+ */
+export const CLAUDE_MODEL_KEYS = [{ key: "seven_day_overage_included", model: "Fable" }] as const;
+
 /** The exact grant Claude marks usable now, for the hub's management-key reset check. */
 export function claudeResetGrant(
   data: unknown,
@@ -158,19 +164,25 @@ function grantKind(grant: Record<string, unknown>): ClaudeResetKind {
 
 /**
  * The windows a grant clears, in agent-pace's names: "5h", "7d", and a model's own week by the
- * model's name ("Fable"). A grant that lists none of them clears what its type says.
+ * model's name ("Fable"). A grant that lists none clears what its type says; one that lists only
+ * windows agent-pace does not know clears none it can name (empty).
  */
 function grantClears(grant: Record<string, unknown>): string[] {
-  const listed = Array.isArray(grant.clears) ? grant.clears : [];
-  const names = [
+  if (!Array.isArray(grant.clears) || grant.clears.length === 0) {
+    return grant.type === "session" ? ["5h"] : ["5h", "7d"];
+  }
+  const listed = grant.clears;
+  return [
     ...windowNames(listed),
     ...CLAUDE_MODEL_KEYS.filter((m) => listed.includes(m.key)).map((m) => m.model),
   ];
-  if (names.length === 0) {
-    return grant.type === "session" ? ["5h"] : ["5h", "7d"];
-  }
-  return names;
 }
+
+/** The order `clears` names windows in: the shared ones, then the models' own. */
+const CLEARS_ORDER: readonly string[] = [
+  ...CLAUDE_WINDOWS.map((w) => w.name),
+  ...CLAUDE_MODEL_KEYS.map((m) => m.model),
+];
 
 /** A reset Claude marks usable now: what the hub's reset check names and a claim spends. */
 export interface ClaudeGrant {
@@ -232,29 +244,32 @@ export interface ClaudeResetGroup {
  */
 export function claudeResetGroups(data: unknown, now: number): ClaudeResetGroup[] | null {
   const block = get(data, "cedar_ember");
-  if (!isRecord(block)) {
+  if (!isRecord(block) || unknownResets(block)) {
     return null;
   }
   if (noResets(block)) {
     return [];
   }
-  const groups = new Map<
-    ClaudeResetKind,
-    {
-      count: number;
-      next: ClaudeGrant | null;
-      expiresAt: number | null;
-      clears: Set<string>;
-      givesBackWeekly: boolean;
-    }
-  >();
+  type Group = {
+    count: number;
+    next: ClaudeGrant | null;
+    expiresAt: number | null;
+    clears: Set<string>;
+    givesBackWeekly: boolean;
+  };
+  const groups = new Map<ClaudeResetKind, Group>();
   for (const g of Array.isArray(block.grants) ? block.grants : []) {
-    const left = isRecord(g) ? amountOf(g.resets_left) : null;
-    if (!isRecord(g) || g.paused === true || !((left !== null && left > 0) || g.usable_now === true)) {
+    // counted as banked counts them: a whole number of resets left, not paused
+    const left = isRecord(g) && isPythonInt(g.resets_left) ? Math.max(0, Number(g.resets_left)) : 0;
+    if (!isRecord(g) || truthy(g.paused) || !(left > 0 || g.usable_now === true)) {
       continue;
     }
+    const clears = grantClears(g);
+    if (clears.length === 0) {
+      continue; // it clears no window agent-pace can name, so it is not offered
+    }
     const kind = grantKind(g);
-    const group = groups.get(kind) ?? {
+    const group: Group = groups.get(kind) ?? {
       count: 0,
       next: null,
       expiresAt: null,
@@ -262,14 +277,13 @@ export function claudeResetGroups(data: unknown, now: number): ClaudeResetGroup[
       givesBackWeekly: false,
     };
     groups.set(kind, group);
-    group.count += left !== null && Number.isInteger(left) && left > 0 ? left : 0;
-    const clears = grantClears(g);
+    group.count += left;
     for (const name of clears) {
       group.clears.add(name);
     }
     group.givesBackWeekly ||= g.gives_back_weekly === true;
-    const ends = typeof g.ends_at === "string" ? Date.parse(g.ends_at) / 1000 : Number.NaN;
-    if (Number.isFinite(ends) && (group.expiresAt === null || ends < group.expiresAt)) {
+    const ends = isoSeconds(g.ends_at);
+    if (ends !== null && ends > now && (group.expiresAt === null || ends < group.expiresAt)) {
       group.expiresAt = ends;
     }
     const usable = group.next === null && block.eligible === true ? usableGrant(g, now) : null;
@@ -286,7 +300,7 @@ export function claudeResetGroups(data: unknown, now: number): ClaudeResetGroup[
             count: group.count,
             next: group.next,
             expiresAt: group.expiresAt,
-            clears: [...group.clears],
+            clears: CLEARS_ORDER.filter((name) => group.clears.has(name)),
             givesBackWeekly: group.givesBackWeekly,
           },
         ]
@@ -304,15 +318,12 @@ export function claudeBanked(data: unknown): { banked: Banked | null; note: stri
   if (!isRecord(block)) {
     return { banked: null, note: null }; // not reported for this login
   }
-  const reason = get(block, "ineligible_reason");
-  if (get(block, "eligible") === false) {
-    if (reason === "surface" || reason === "cli_version") {
-      // the server did not take us for Claude Code
-      return {
-        banked: null,
-        note: `Claude banked resets unknown (the usage endpoint says ${reason})`,
-      };
-    }
+  if (unknownResets(block)) {
+    // the server did not take us for Claude Code
+    return {
+      banked: null,
+      note: `Claude banked resets unknown (the usage endpoint says ${get(block, "ineligible_reason")})`,
+    };
   }
   if (noResets(block)) {
     return { banked: { count: 0, credits: [] }, note: null };
@@ -368,12 +379,6 @@ function grantCredits(
   return credits;
 }
 
-/**
- * The keys Claude names a model's own weekly window by in a reset grant's `clears`, and the
- * model each is for, as Claude Code labels them ("Fable limit" for seven_day_overage_included).
- */
-export const CLAUDE_MODEL_KEYS = [{ key: "seven_day_overage_included", model: "Fable" }] as const;
-
 /** Whether the usage response's model name (such as "Fable" or "Fable 5.1") is this model. */
 function isModel(displayName: string, model: string): boolean {
   const name = displayName.trim().toLowerCase();
@@ -396,6 +401,24 @@ export interface ModelUsage {
 
 const MODEL_WINDOW_S = CLAUDE_WINDOWS[1].lengthS;
 
+/** Whether the cedar_ember block says the server did not take the client for Claude Code, so its resets are unknown. */
+function unknownResets(block: Record<string, unknown>): boolean {
+  const reason = get(block, "ineligible_reason");
+  return get(block, "eligible") === false && (reason === "surface" || reason === "cli_version");
+}
+
+/** An ISO time as unix seconds; null when it is not one. */
+function isoSeconds(value: unknown): number | null {
+  if (typeof value !== "string" || !value) {
+    return null;
+  }
+  try {
+    return parseIso(value.replaceAll("Z", "+00:00"));
+  } catch {
+    return null;
+  }
+}
+
 /** Whether the cedar_ember block says the plan gets no banked resets at all. */
 function noResets(block: Record<string, unknown>): boolean {
   const reason = get(block, "ineligible_reason");
@@ -411,14 +434,7 @@ function limitResetsAt(value: unknown): number | null {
     // unix seconds; milliseconds or a time before 2001 is not one
     return Number.isFinite(seconds) && seconds > 1e9 && seconds < 1e11 ? seconds : null;
   }
-  if (typeof value !== "string" || !value) {
-    return null;
-  }
-  try {
-    return parseIso(value.replaceAll("Z", "+00:00"));
-  } catch {
-    return null;
-  }
+  return isoSeconds(value);
 }
 
 /**

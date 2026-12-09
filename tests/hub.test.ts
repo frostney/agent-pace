@@ -835,7 +835,11 @@ describe("HubService", () => {
     expect(await wrong.json()).toMatchObject({ code: "grant_changed" });
     const reserved = await handle(grantRequest(undefined, "POST", MANAGEMENT_KEY, "fable_next", "fable"));
     expect(reserved.status).toBe(200);
-    expect(await reserved.json()).toMatchObject({ reservation: expect.any(String) });
+    const { reservation } = (await reserved.json()) as { reservation: string };
+    expect(reservation).toEqual(expect.any(String));
+    // releasing it goes by the reservation alone, whatever kind the request names
+    const released = await handle(grantRequest(undefined, "DELETE", MANAGEMENT_KEY, reservation, "opus"));
+    expect([released.status, await released.json()]).toEqual([200, { released: true }]);
     // the grant ids stay off the pool clients' answer
     c.clock += 61;
     mono += 61;
@@ -877,12 +881,51 @@ describe("HubService", () => {
         NOW,
       ),
     ).toEqual([]);
+    // resets unknown (the server did not take the client for Claude Code): unknown, as banked is
     expect(
       claudeResetGroups(
         { cedar_ember: { eligible: false, ineligible_reason: "surface", grants: [usable] } },
         NOW,
+      ),
+    ).toBeNull();
+    // an account Claude does not take as eligible for another reason spends none now
+    expect(
+      claudeResetGroups(
+        { cedar_ember: { eligible: false, ineligible_reason: "other", grants: [usable] } },
+        NOW,
       )?.map((x) => x.next),
     ).toEqual([null]);
+    // counted and dated as banked counts them; a reset for windows agent-pace cannot name is not offered
+    const odd = claudeResetGroups(
+      {
+        cedar_ember: {
+          eligible: true,
+          grants: [
+            g({
+              type: "weekly",
+              clears: ["seven_day_overage_included", "seven_day"],
+              ends_at: iso(NOW - 60),
+            }),
+            g({ type: "weekly", clears: ["seven_day"], ends_at: iso(NOW + 600) }),
+            g({ type: "weekly", clears: ["seven_day"], paused: 1 }),
+            g({ type: "weekly", clears: ["seven_day"], resets_left: 1.5 }),
+            g({ type: "weekly", clears: ["seven_day_opus"] }),
+            g({ type: "full", clears: ["some_new_key"] }),
+          ],
+        },
+      },
+      NOW,
+    );
+    expect(odd).toEqual([
+      {
+        kind: "weekly",
+        count: 2,
+        next: null,
+        expiresAt: NOW + 600,
+        clears: ["7d", "Fable"],
+        givesBackWeekly: false,
+      },
+    ]);
     // only the reason itself names a plan with no resets, as before
     const listed = {
       cedar_ember: { eligible: false, ineligible_reason: ["tier"], grants: [g({ clears: ["seven_day"] })] },
@@ -903,6 +946,16 @@ describe("HubService", () => {
     mono += 61;
     answers[USAGE_URL] = [200, grantUsage("model_only", NOW + 3600, ["opus_weekly"])];
     expect(await (await handle(grantRequest())).json()).toEqual({ grant: null });
+    // nor as a reset of a kind: it does not say it clears a window agent-pace can name
+    for (const kind of ["session", "weekly", "full"]) {
+      expect(
+        await (await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", kind))).json(),
+      ).toEqual({
+        grant: null,
+      });
+    }
+    const body = (await (await handle(get("/v1/usage/claude"))).json()) as Fields;
+    expect((body.accounts as Fields[])[0]?.reset_kinds).toEqual([]);
   });
 
   test("limits tells a window that has not started from one the plan does not have", async () => {
