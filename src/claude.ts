@@ -175,18 +175,11 @@ export function claudeBanked(data: unknown): { banked: Banked | null; note: stri
         note: `Claude banked resets unknown (the usage endpoint says ${reason})`,
       };
     }
-    if (reason === "tier" || reason === "tenure" || reason === "mobile") {
+    if (NO_RESETS.has(String(reason))) {
       return { banked: { count: 0, credits: [] }, note: null };
     }
   }
-  const credits: Credit[] = [];
-  const grants = get(block, "grants");
-  for (const g of truthy(grants) ? items(grants) : []) {
-    const left = isRecord(g) ? get(g, "resets_left") : null;
-    if (!isRecord(g) || truthy(get(g, "paused")) || !isPythonInt(left)) {
-      continue;
-    }
-    let clears: string[];
+  const credits = grantCredits(block, (g) => {
     if (truthy(get(g, "clears"))) {
       const names = new Set<string>();
       for (const key of items(get(g, "clears"))) {
@@ -195,13 +188,33 @@ export function claudeBanked(data: unknown): { banked: Banked | null; note: stri
           names.add(name);
         }
       }
-      clears = [...names].sort();
-      if (clears.length === 0) {
-        continue; // it clears nothing agent-pace paces
-      }
-    } else {
-      // fall back to the grant type: a session reset only clears the 5h window
-      clears = get(g, "type") === "session" ? ["5h"] : ["5h", "7d"];
+      // null when it clears nothing agent-pace paces
+      return names.size === 0 ? null : [...names].sort();
+    }
+    // fall back to the grant type: a session reset only clears the 5h window
+    return get(g, "type") === "session" ? ["5h"] : ["5h", "7d"];
+  });
+  return { banked: { count: credits.length, credits }, note: null };
+}
+
+/**
+ * One credit per reset left on each banked grant in a cedar_ember block (resets left, not
+ * paused) that `clearsOf` names windows for; `clearsOf` answers null to leave a grant out.
+ */
+function grantCredits(
+  block: Record<string, unknown>,
+  clearsOf: (grant: Record<string, unknown>) => string[] | null,
+): Credit[] {
+  const credits: Credit[] = [];
+  const grants = get(block, "grants");
+  for (const g of truthy(grants) ? items(grants) : []) {
+    const left = isRecord(g) ? get(g, "resets_left") : null;
+    if (!isRecord(g) || truthy(get(g, "paused")) || !isPythonInt(left)) {
+      continue;
+    }
+    const clears = clearsOf(g);
+    if (clears === null) {
+      continue;
     }
     let ends: number | null = null;
     const endsAt = get(g, "ends_at");
@@ -220,7 +233,115 @@ export function claudeBanked(data: unknown): { banked: Banked | null; note: stri
       credits.push({ expiresAt: ends, title, clears });
     }
   }
-  return { banked: { count: credits.length, credits }, note: null };
+  return credits;
+}
+
+/**
+ * The keys Claude names a model's own weekly window by in a reset grant's `clears`, and the
+ * model each is for, as Claude Code labels them ("Fable limit" for seven_day_overage_included).
+ */
+export const CLAUDE_MODEL_KEYS = [
+  { key: "seven_day_overage_included", model: "Fable" },
+  { key: "seven_day_opus", model: "Opus" },
+  { key: "seven_day_sonnet", model: "Sonnet" },
+] as const;
+
+/** Whether the usage response's model name (such as "Fable" or "Fable 5.1") is this model. */
+function isModel(displayName: string, model: string): boolean {
+  const name = displayName.trim().toLowerCase();
+  const wanted = model.toLowerCase();
+  return name === wanted || name.startsWith(`${wanted} `);
+}
+
+/** A model's own weekly limit on a Claude account, beside the windows every model shares. */
+export interface ModelUsage {
+  /** The model as the usage response names it, such as "Fable". */
+  readonly model: string;
+  /** Its weekly window, named "7d"; null when the response gives no use or no reset time. */
+  readonly window: UsageWindow | null;
+  /**
+   * The banked resets that clear its window, each naming every window it clears ("5h", "7d",
+   * and the model's name); null when they cannot be known.
+   */
+  readonly banked: Banked | null;
+}
+
+const MODEL_WINDOW_S = 7 * 86400;
+
+/** The ineligible reasons claudeBanked reads as no banked resets at all. */
+const NO_RESETS = new Set(["tier", "tenure", "mobile"]);
+
+/** A reset time as the usage response's limits give it: an ISO time or unix seconds. */
+function limitResetsAt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value !== "string" || !value) {
+    return null;
+  }
+  try {
+    return parseIso(value.replaceAll("Z", "+00:00"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The models with a weekly limit of their own, from the usage response's `limits` list (its
+ * `weekly_scoped` entries), with the banked resets that clear each. Claude Code's /usage shows
+ * the same entries as "Current week (<model>)". An entry it cannot read is left out, so the
+ * windows every model shares are read as before.
+ */
+export function claudeModels(data: unknown, now: number): ModelUsage[] {
+  const limits = get(data, "limits");
+  if (!Array.isArray(limits)) {
+    return [];
+  }
+  const shared = claudeBanked(data).banked;
+  const block = get(data, "cedar_ember");
+  const models: ModelUsage[] = [];
+  for (const entry of limits) {
+    if (!isRecord(entry) || entry.kind !== "weekly_scoped") {
+      continue;
+    }
+    const scope = entry.scope;
+    const named = isRecord(scope) && isRecord(scope.model) ? scope.model.display_name : null;
+    const model = typeof named === "string" ? named.trim() : "";
+    if (!model || model.length > 64 || models.some((m) => m.model === model)) {
+      continue;
+    }
+    const used = amountOf(entry.percent);
+    const resetsAt = limitResetsAt(entry.resets_at);
+    const window: UsageWindow | null =
+      used === null || resetsAt === null
+        ? null
+        : { name: "7d", used, lengthS: MODEL_WINDOW_S, observedAt: now, resetsAt };
+    const key = CLAUDE_MODEL_KEYS.find((k) => isModel(model, k.model))?.key;
+    let banked: Banked | null = null;
+    if (shared !== null && key !== undefined && isRecord(block)) {
+      // known, as for the shared windows; a plan that gets no resets has none here either
+      const none = get(block, "eligible") === false && NO_RESETS.has(String(get(block, "ineligible_reason")));
+      const credits = none
+        ? []
+        : grantCredits(block, (g) => {
+            const listed = truthy(get(g, "clears")) ? items(get(g, "clears")) : [];
+            if (!listed.includes(key)) {
+              return null; // a grant that does not say it clears this model's window
+            }
+            const names = new Set<string>([model]);
+            for (const k of listed) {
+              const name = CLAUDE_WINDOWS.find((w) => w.key === k)?.name;
+              if (name !== undefined) {
+                names.add(name);
+              }
+            }
+            return [...names].sort();
+          });
+      banked = { count: credits.length, credits };
+    }
+    models.push({ model, window, banked });
+  }
+  return models;
 }
 
 /** What the usage response's extra_usage block says, in minor units of `currency`. */

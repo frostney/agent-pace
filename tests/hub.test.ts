@@ -9,7 +9,12 @@ import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "
 import { constants } from "node:os";
 import { join } from "node:path";
 import { hoursToEmpty } from "../src/assess.ts";
-import { claudeResetGrant, USAGE_URL as LOCAL_CLAUDE_USAGE_URL } from "../src/claude.ts";
+import {
+  claudeBanked,
+  claudeModels,
+  claudeResetGrant,
+  USAGE_URL as LOCAL_CLAUDE_USAGE_URL,
+} from "../src/claude.ts";
 import { main } from "../src/cli.ts";
 import { CODEX_RESET_CREDITS_URL, CODEX_USAGE_URL } from "../src/codex.ts";
 import type { Host } from "../src/host.ts";
@@ -84,6 +89,24 @@ function upstreamAnswers(): Record<string, Record<string, [number, unknown]>> {
         {
           five_hour: { utilization: 40, resets_at: iso(NOW + 7200) },
           seven_day: { utilization: 60, resets_at: iso(NOW + 3 * 86400) },
+          // as Claude answered on 9 Dec 2026: the shared week, and Fable's own week beside it
+          limits: [
+            {
+              kind: "weekly_all",
+              group: "weekly",
+              percent: 60,
+              resets_at: iso(NOW + 3 * 86400),
+              scope: null,
+            },
+            {
+              kind: "weekly_scoped",
+              group: "weekly",
+              percent: 69,
+              percent_precise: 68.3,
+              resets_at: iso(NOW + 3 * 86400),
+              scope: { model: { id: null, display_name: "Fable" }, surface: null },
+            },
+          ],
           cedar_ember: {
             eligible: true,
             grants: [
@@ -92,7 +115,15 @@ function upstreamAnswers(): Record<string, Record<string, [number, unknown]>> {
                 type: "full",
                 resets_left: 1,
                 ends_at: iso(NOW + 2 * 86400),
-                clears: ["five_hour", "seven_day"],
+                clears: ["five_hour", "seven_day", "seven_day_overage_included"],
+                paused: false,
+              },
+              {
+                label: "Fable reset",
+                type: "full",
+                resets_left: 2,
+                ends_at: iso(NOW + 90 * 86400),
+                clears: ["seven_day_overage_included"],
                 paused: false,
               },
             ],
@@ -377,6 +408,24 @@ describe("HubService", () => {
             count: 1,
             credits: [{ expires_at: NOW + 2 * 86400, title: "One usage-limit reset", clears: ["5h", "7d"] }],
           },
+          models: [
+            {
+              model: "Fable",
+              window: { name: "7d", used: 69, resets_at: NOW + 3 * 86400, length_s: 604800 },
+              banked: {
+                count: 3,
+                credits: [
+                  {
+                    expires_at: NOW + 2 * 86400,
+                    title: "One usage-limit reset",
+                    clears: ["5h", "7d", "Fable"],
+                  },
+                  { expires_at: NOW + 90 * 86400, title: "Fable reset", clears: ["Fable"] },
+                  { expires_at: NOW + 90 * 86400, title: "Fable reset", clears: ["Fable"] },
+                ],
+              },
+            },
+          ],
         },
         {
           label: "claude 2",
@@ -394,6 +443,7 @@ describe("HubService", () => {
           ],
           limits: ["5h", "7d"],
           banked: null,
+          models: [],
         },
         {
           label: "claude 3",
@@ -408,6 +458,7 @@ describe("HubService", () => {
           windows: [],
           limits: null,
           banked: null,
+          models: null,
         },
         {
           label: "claude 4",
@@ -422,6 +473,7 @@ describe("HubService", () => {
           windows: [],
           limits: null,
           banked: null,
+          models: null,
         },
       ],
     });
@@ -720,6 +772,85 @@ describe("HubService", () => {
     expect(notStarted?.limits).toEqual(["5h", "7d"]);
   });
 
+  test("a model's own weekly limit: what is read, what is left out, and when its resets are unknown", () => {
+    const scoped = (display_name: unknown, percent: unknown, resets_at: unknown) => ({
+      kind: "weekly_scoped",
+      percent,
+      resets_at,
+      scope: { model: { id: null, display_name } },
+    });
+    const fableGrant = (fields: Fields = {}) => ({
+      label: "Fable reset",
+      type: "full",
+      resets_left: 1,
+      ends_at: iso(NOW + 86400),
+      clears: ["seven_day_overage_included"],
+      paused: false,
+      ...fields,
+    });
+    const data = {
+      seven_day: { utilization: 10, resets_at: iso(NOW + 86400) },
+      limits: [
+        { kind: "weekly_all", percent: 10, resets_at: iso(NOW + 86400), scope: null },
+        scoped("Fable 5.1", 5, NOW + 3600), // unix seconds, as Claude Code also reads them
+        scoped("Fable 5.1", 99, NOW + 7200), // the same model again: the first one counts
+        scoped("Haiku", 7, iso(NOW + 86400)), // no reset names its window
+        scoped("Sonnet", true, null), // no use or reset time: listed, without a window
+        scoped(null, 1, iso(NOW)),
+        scoped("x".repeat(65), 1, iso(NOW)),
+        { kind: "weekly_scoped", percent: 1, resets_at: iso(NOW), scope: null },
+        "not an entry",
+      ],
+      cedar_ember: {
+        eligible: true,
+        grants: [
+          fableGrant(),
+          fableGrant({ paused: true }),
+          fableGrant({ resets_left: 0 }),
+          fableGrant({ clears: ["seven_day", "seven_day_overage_included"], ends_at: null }),
+          fableGrant({ clears: null }), // no list: it does not say it clears a model's window
+        ],
+      },
+    };
+    expect(claudeModels(data, NOW)).toEqual([
+      {
+        model: "Fable 5.1",
+        window: { name: "7d", used: 5, lengthS: 604800, observedAt: NOW, resetsAt: NOW + 3600 },
+        banked: {
+          count: 2,
+          credits: [
+            { expiresAt: NOW + 86400, title: "Fable reset", clears: ["Fable 5.1"] },
+            { expiresAt: null, title: "Fable reset", clears: ["7d", "Fable 5.1"] },
+          ],
+        },
+      },
+      {
+        model: "Haiku",
+        window: { name: "7d", used: 7, lengthS: 604800, observedAt: NOW, resetsAt: NOW + 86400 },
+        banked: null,
+      },
+      { model: "Sonnet", window: null, banked: { count: 0, credits: [] } },
+    ]);
+    // the shared windows' banked resets do not change: a Fable-only grant clears nothing they pace
+    expect(claudeBanked(data).banked?.count).toBe(2);
+    // unknown when the shared resets are unknown, none when the plan gets none
+    const fableOnly = { limits: [scoped("Fable", 50, iso(NOW + 86400))] };
+    expect(claudeModels(fableOnly, NOW)[0]?.banked).toBeNull();
+    const surface = {
+      ...fableOnly,
+      cedar_ember: { eligible: false, ineligible_reason: "surface", grants: [fableGrant()] },
+    };
+    expect(claudeModels(surface, NOW)[0]?.banked).toBeNull();
+    const tier = {
+      ...fableOnly,
+      cedar_ember: { eligible: false, ineligible_reason: "tier", grants: [fableGrant()] },
+    };
+    expect(claudeModels(tier, NOW)[0]?.banked).toEqual({ count: 0, credits: [] });
+    // no limits list (or not a list): no models
+    expect(claudeModels({ seven_day: data.seven_day }, NOW)).toEqual([]);
+    expect(claudeModels({ limits: {} }, NOW)).toEqual([]);
+  });
+
   test("Codex accounts carry their plan, weight and banked resets", async () => {
     const body = (await (await service()(get("/v1/usage/codex"))).json()) as Fields;
     expect(body.accounts).toEqual([
@@ -739,6 +870,7 @@ describe("HubService", () => {
         ],
         limits: null,
         banked: { count: 1, credits: [{ expires_at: NOW + 86400, title: "Full reset", clears: null }] },
+        models: null,
       },
       {
         label: "codex 2",
@@ -756,6 +888,7 @@ describe("HubService", () => {
         ],
         limits: null,
         banked: { count: 0, credits: [] },
+        models: null,
       },
     ]);
     // the reset list only for the account the usage says has some; every call a GET

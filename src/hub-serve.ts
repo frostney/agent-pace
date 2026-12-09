@@ -18,9 +18,11 @@ import {
   claudeBanked,
   claudeCliVersion,
   claudeLimits,
+  claudeModels,
   claudeResetGrant,
   claudeUsageHeaders,
   claudeWindows,
+  type ModelUsage,
   USAGE_URL,
 } from "./claude.ts";
 import { CODEX_RESET_CREDITS_URL, CODEX_USAGE_URL, codexResetCredits, codexUsageWindows } from "./codex.ts";
@@ -174,6 +176,8 @@ interface AccountRead {
   /** The windows it has a limit on, started or not; null when the provider does not say. */
   readonly limits: string[] | null;
   readonly banked: Banked | null;
+  /** Claude only: the models with a weekly limit of their own; null for Codex. */
+  readonly models: ModelUsage[] | null;
   readonly plan: string | null;
   readonly grant?: ReturnType<typeof claudeResetGrant>;
 }
@@ -213,6 +217,7 @@ async function readClaudeAccount(
       windows: claudeWindows(got.data, host.now()),
       limits: claudeLimits(got.data),
       banked: claudeBanked(got.data).banked,
+      models: claudeModels(got.data, host.now()),
       plan: null,
       grant: claudeResetGrant(got.data, host.now()),
     };
@@ -266,12 +271,23 @@ async function readCodexAccount(
     windows: usage.windows,
     limits: null,
     banked,
+    models: null,
     plan: usage.plan ?? (typeof tokenPlan === "string" && tokenPlan ? tokenPlan : null),
   };
 }
 
 function windowJson(w: UsageWindow): JsonObject {
   return { name: w.name, used: float(w.used), resets_at: float(w.resetsAt), length_s: w.lengthS };
+}
+
+function modelsJson(models: readonly ModelUsage[] | null): Json {
+  return models === null
+    ? null
+    : models.map((m) => ({
+        model: m.model,
+        window: m.window === null ? null : windowJson(m.window),
+        banked: bankedJson(m.banked),
+      }));
 }
 
 function bankedJson(banked: Banked | null): Json {
@@ -628,6 +644,7 @@ async function readProvider(
         windows: [],
         limits: null,
         banked: null,
+        models: null,
       });
       if (file.disabled === true) {
         return left("disabled", null);
@@ -660,6 +677,7 @@ async function readProvider(
         windows: got.read.windows.map(windowJson),
         limits: got.read.limits,
         banked: bankedJson(got.read.banked),
+        models: modelsJson(got.read.models),
       };
     }),
   );

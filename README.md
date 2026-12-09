@@ -510,8 +510,16 @@ under `/agent-pace`. Its options:
   `used`, `resets_at`, `length_s`; times in unix seconds), `limits` (the names of the windows the
   account has a limit on, started or not, so a 5-hour window that has not started is told from
   a plan without one; null for Codex, which does not say, and for an account not read) and
-  `banked` (`count`, `credits` with `expires_at`, `title`, `clears`; null when unknown), with
-  the header `X-Agent-Pace-Hub: 1`.
+  `banked` (`count`, `credits` with `expires_at`, `title`, `clears`; null when unknown), and
+  `models` (8.2): the models with a weekly limit of their own beside the windows every model
+  shares, such as Fable, as Claude Code's /usage shows them ("Current week (Fable)"). Each has
+  `model` (the name Claude gives it), `window` (as in `windows`, named `7d`; null when Claude
+  gives no use or reset time) and `banked` (the banked resets that clear its window, each
+  `clears` naming every window it clears, the model's own by the model's name, such as
+  `["Fable"]` or `["7d", "Fable"]`; null when unknown). `models` is empty when Claude lists no
+  such limit, and null for Codex and for an account not read. A model's own resets are not in
+  `banked`, which keeps only the resets that clear `5h` or `7d`. With the header
+  `X-Agent-Pace-Hub: 1`.
   The `label` is the note the credential has on the hub (unless it looks like an email
   address), else the provider and its place in the hub's list ("claude 2"), which moves when an
   account is added: set a note for a lasting name. No token, email address or upstream body is
