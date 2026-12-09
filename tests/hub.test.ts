@@ -9,7 +9,13 @@ import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "
 import { constants } from "node:os";
 import { join } from "node:path";
 import { hoursToEmpty } from "../src/assess.ts";
-import { claudeResetGrant, USAGE_URL as LOCAL_CLAUDE_USAGE_URL } from "../src/claude.ts";
+import {
+  claudeBanked,
+  claudeModels,
+  claudeResetGrant,
+  claudeResetGroups,
+  USAGE_URL as LOCAL_CLAUDE_USAGE_URL,
+} from "../src/claude.ts";
 import { main } from "../src/cli.ts";
 import { CODEX_RESET_CREDITS_URL, CODEX_USAGE_URL } from "../src/codex.ts";
 import type { Host } from "../src/host.ts";
@@ -84,6 +90,24 @@ function upstreamAnswers(): Record<string, Record<string, [number, unknown]>> {
         {
           five_hour: { utilization: 40, resets_at: iso(NOW + 7200) },
           seven_day: { utilization: 60, resets_at: iso(NOW + 3 * 86400) },
+          // as Claude answered on 9 Dec 2026: the shared week, and Fable's own week beside it
+          limits: [
+            {
+              kind: "weekly_all",
+              group: "weekly",
+              percent: 60,
+              resets_at: iso(NOW + 3 * 86400),
+              scope: null,
+            },
+            {
+              kind: "weekly_scoped",
+              group: "weekly",
+              percent: 69,
+              percent_precise: 68.3,
+              resets_at: iso(NOW + 3 * 86400),
+              scope: { model: { id: null, display_name: "Fable" }, surface: null },
+            },
+          ],
           cedar_ember: {
             eligible: true,
             grants: [
@@ -92,7 +116,16 @@ function upstreamAnswers(): Record<string, Record<string, [number, unknown]>> {
                 type: "full",
                 resets_left: 1,
                 ends_at: iso(NOW + 2 * 86400),
-                clears: ["five_hour", "seven_day"],
+                clears: ["five_hour", "seven_day", "seven_day_overage_included"],
+                paused: false,
+              },
+              {
+                label: "Fable reset",
+                type: "full",
+                resets_left: 2,
+                ends_at: iso(NOW + 90 * 86400),
+                clears: ["seven_day_overage_included"],
+                gives_back_weekly: true,
                 paused: false,
               },
             ],
@@ -265,12 +298,14 @@ function grantRequest(
   method = "GET",
   key = MANAGEMENT_KEY,
   value = "unused",
+  kind: string | null = null,
 ): Request {
   const fields = ["id", "name", "email", "created_at", "modtime", "last_refresh"];
   const revision = createHash("sha256")
     .update(JSON.stringify(fields.map((field) => (typeof file[field] === "string" ? file[field] : null))))
     .digest("hex");
-  return new Request(`http://127.0.0.1:8318/v1/claude/reset-grant?auth_index=${file.auth_index}`, {
+  const query = `auth_index=${file.auth_index}${kind === null ? "" : `&kind=${kind}`}`;
+  return new Request(`http://127.0.0.1:8318/v1/claude/reset-grant?${query}`, {
     method,
     headers: {
       authorization: `Bearer ${key}`,
@@ -377,6 +412,43 @@ describe("HubService", () => {
             count: 1,
             credits: [{ expires_at: NOW + 2 * 86400, title: "One usage-limit reset", clears: ["5h", "7d"] }],
           },
+          models: [
+            {
+              model: "Fable",
+              window: { name: "7d", used: 69, resets_at: NOW + 3 * 86400, length_s: 604800 },
+              banked: {
+                count: 3,
+                credits: [
+                  {
+                    expires_at: NOW + 2 * 86400,
+                    title: "One usage-limit reset",
+                    clears: ["5h", "7d", "Fable"],
+                  },
+                  { expires_at: NOW + 90 * 86400, title: "Fable reset", clears: ["Fable"] },
+                  { expires_at: NOW + 90 * 86400, title: "Fable reset", clears: ["Fable"] },
+                ],
+              },
+            },
+          ],
+          // by kind, as Claude Code's /limit-reset offers them; neither is usable now (no usable_now)
+          reset_kinds: [
+            {
+              kind: "fable",
+              count: 2,
+              usable: false,
+              expires_at: NOW + 90 * 86400,
+              clears: ["Fable"],
+              gives_back_weekly: true,
+            },
+            {
+              kind: "full",
+              count: 1,
+              usable: false,
+              expires_at: NOW + 2 * 86400,
+              clears: ["5h", "7d", "Fable"],
+              gives_back_weekly: false,
+            },
+          ],
         },
         {
           label: "claude 2",
@@ -394,6 +466,8 @@ describe("HubService", () => {
           ],
           limits: ["5h", "7d"],
           banked: null,
+          models: [],
+          reset_kinds: null,
         },
         {
           label: "claude 3",
@@ -408,6 +482,8 @@ describe("HubService", () => {
           windows: [],
           limits: null,
           banked: null,
+          models: null,
+          reset_kinds: null,
         },
         {
           label: "claude 4",
@@ -422,6 +498,8 @@ describe("HubService", () => {
           windows: [],
           limits: null,
           banked: null,
+          models: null,
+          reset_kinds: null,
         },
       ],
     });
@@ -683,6 +761,178 @@ describe("HubService", () => {
     expect(cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1")).toHaveLength(2);
   });
 
+  test("a reset of a chosen kind: the check names that kind's grant, and only it can be reserved", async () => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    // as Claude answered on 9 Dec 2026: a weekly grant in line, a spent and a usable Fable reset
+    const grant = (id: string, fields: Fields) => ({
+      id,
+      label: id,
+      paused: false,
+      ends_at: iso(NOW + 86400),
+      ...fields,
+    });
+    answers[USAGE_URL] = [
+      200,
+      {
+        seven_day: { utilization: 100, resets_at: iso(NOW + 3 * 86400) },
+        cedar_ember: {
+          eligible: true,
+          next_grant_id: "weekly_now",
+          grants: [
+            grant("weekly_now", {
+              type: "weekly",
+              resets_left: 1,
+              usable_now: true,
+              clears: ["seven_day", "seven_day_overage_included"],
+            }),
+            grant("fable_spent", {
+              type: "full",
+              resets_left: 0,
+              usable_now: false,
+              clears: ["seven_day_overage_included"],
+              gives_back_weekly: true,
+            }),
+            grant("fable_next", {
+              type: "full",
+              resets_left: 2,
+              usable_now: true,
+              clears: ["seven_day_overage_included"],
+              gives_back_weekly: true,
+              ends_at: iso(NOW + 90 * 86400),
+            }),
+          ],
+        },
+      },
+    ];
+    expect(
+      await (await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", "fable"))).json(),
+    ).toEqual({
+      grant: {
+        id: "fable_next",
+        expires_at: NOW + 90 * 86400,
+        clears: ["Fable"],
+        kind: "fable",
+        gives_back_weekly: true,
+      },
+    });
+    // without a kind: Claude's next grant in line, in the shared windows' names, as before
+    expect(await (await handle(grantRequest())).json()).toEqual({
+      grant: { id: "weekly_now", expires_at: NOW + 86400, clears: ["7d"] },
+    });
+    expect(
+      await (await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", "weekly"))).json(),
+    ).toMatchObject({
+      grant: { id: "weekly_now", clears: ["7d", "Fable"], kind: "weekly", gives_back_weekly: false },
+    });
+    expect(
+      await (await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", "session"))).json(),
+    ).toEqual({ grant: null });
+    expect((await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", "opus"))).status).toBe(400);
+    // a confirmation names the kind's grant; another kind's grant is refused
+    const wrong = await handle(grantRequest(undefined, "POST", MANAGEMENT_KEY, "weekly_now", "fable"));
+    expect(wrong.status).toBe(409);
+    expect(await wrong.json()).toMatchObject({ code: "grant_changed" });
+    const reserved = await handle(grantRequest(undefined, "POST", MANAGEMENT_KEY, "fable_next", "fable"));
+    expect(reserved.status).toBe(200);
+    const { reservation } = (await reserved.json()) as { reservation: string };
+    expect(reservation).toEqual(expect.any(String));
+    // releasing it goes by the reservation alone, whatever kind the request names
+    const released = await handle(grantRequest(undefined, "DELETE", MANAGEMENT_KEY, reservation, "opus"));
+    expect([released.status, await released.json()]).toEqual([200, { released: true }]);
+    // the grant ids stay off the pool clients' answer
+    c.clock += 61;
+    mono += 61;
+    const pool = await (await handle(get("/v1/usage/claude"))).text();
+    expect(pool).not.toContain("fable_next");
+  });
+
+  test("reset kinds follow Claude Code: a reset giving back weekly use is Fable's; the rest by type or clears", () => {
+    const g = (fields: Fields) => ({ resets_left: 1, paused: false, ...fields });
+    const groups = claudeResetGroups(
+      {
+        cedar_ember: {
+          eligible: true,
+          grants: [
+            g({ type: "full", clears: ["seven_day_overage_included"], gives_back_weekly: true }),
+            g({ clears: ["five_hour"] }),
+            g({ clears: ["seven_day"] }),
+            g({ clears: ["five_hour", "seven_day"] }),
+            g({ type: "weekly", clears: ["seven_day"], paused: true }), // paused: not offered
+            g({ type: "weekly", resets_left: 0, usable_now: false }), // nothing left: not offered
+            "not a grant",
+          ],
+        },
+      },
+      NOW,
+    );
+    expect(groups?.map((x) => [x.kind, x.count, x.clears])).toEqual([
+      ["session", 1, ["5h"]],
+      ["weekly", 1, ["7d"]],
+      ["fable", 1, ["Fable"]],
+      ["full", 1, ["5h", "7d"]],
+    ]);
+    expect(claudeResetGroups({ seven_day: null }, NOW)).toBeNull();
+    // a plan with no resets has none; an account Claude does not take as eligible spends none now
+    const usable = g({ id: "w1", type: "weekly", usable_now: true });
+    expect(
+      claudeResetGroups(
+        { cedar_ember: { eligible: false, ineligible_reason: "tier", grants: [usable] } },
+        NOW,
+      ),
+    ).toEqual([]);
+    // resets unknown (the server did not take the client for Claude Code): unknown, as banked is
+    expect(
+      claudeResetGroups(
+        { cedar_ember: { eligible: false, ineligible_reason: "surface", grants: [usable] } },
+        NOW,
+      ),
+    ).toBeNull();
+    // an account Claude does not take as eligible for another reason spends none now
+    expect(
+      claudeResetGroups(
+        { cedar_ember: { eligible: false, ineligible_reason: "other", grants: [usable] } },
+        NOW,
+      )?.map((x) => x.next),
+    ).toEqual([null]);
+    // counted and dated as banked counts them; a reset for windows agent-pace cannot name is not offered
+    const odd = claudeResetGroups(
+      {
+        cedar_ember: {
+          eligible: true,
+          grants: [
+            g({
+              type: "weekly",
+              clears: ["seven_day_overage_included", "seven_day"],
+              ends_at: iso(NOW - 60),
+            }),
+            g({ type: "weekly", clears: ["seven_day"], ends_at: iso(NOW + 600) }),
+            g({ type: "weekly", clears: ["seven_day"], paused: 1 }),
+            g({ type: "weekly", clears: ["seven_day"], resets_left: 1.5 }),
+            g({ type: "weekly", clears: ["seven_day_opus"] }),
+            g({ type: "full", clears: ["some_new_key"] }),
+          ],
+        },
+      },
+      NOW,
+    );
+    expect(odd).toEqual([
+      {
+        kind: "weekly",
+        count: 2,
+        next: null,
+        expiresAt: NOW + 600,
+        clears: ["7d", "Fable"],
+        givesBackWeekly: false,
+      },
+    ]);
+    // only the reason itself names a plan with no resets, as before
+    const listed = {
+      cedar_ember: { eligible: false, ineligible_reason: ["tier"], grants: [g({ clears: ["seven_day"] })] },
+    };
+    expect(claudeBanked(listed).banked?.count).toBe(1);
+  });
+
   test("an invalid reset count or a reset for other windows is never offered", async () => {
     const handle = service();
     const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
@@ -696,6 +946,16 @@ describe("HubService", () => {
     mono += 61;
     answers[USAGE_URL] = [200, grantUsage("model_only", NOW + 3600, ["opus_weekly"])];
     expect(await (await handle(grantRequest())).json()).toEqual({ grant: null });
+    // nor as a reset of a kind: it does not say it clears a window agent-pace can name
+    for (const kind of ["session", "weekly", "full"]) {
+      expect(
+        await (await handle(grantRequest(undefined, "GET", MANAGEMENT_KEY, "unused", kind))).json(),
+      ).toEqual({
+        grant: null,
+      });
+    }
+    const body = (await (await handle(get("/v1/usage/claude"))).json()) as Fields;
+    expect((body.accounts as Fields[])[0]?.reset_kinds).toEqual([]);
   });
 
   test("limits tells a window that has not started from one the plan does not have", async () => {
@@ -720,6 +980,99 @@ describe("HubService", () => {
     expect(notStarted?.limits).toEqual(["5h", "7d"]);
   });
 
+  test("a model's own weekly limit: what is read, what is left out, and when its resets are unknown", () => {
+    const scoped = (display_name: unknown, percent: unknown, resets_at: unknown) => ({
+      kind: "weekly_scoped",
+      percent,
+      resets_at,
+      scope: { model: { id: null, display_name } },
+    });
+    const fableGrant = (fields: Fields = {}) => ({
+      label: "Fable reset",
+      type: "full",
+      resets_left: 1,
+      ends_at: iso(NOW + 86400),
+      clears: ["seven_day_overage_included"],
+      paused: false,
+      ...fields,
+    });
+    const data = {
+      seven_day: { utilization: 10, resets_at: iso(NOW + 86400) },
+      limits: [
+        { kind: "weekly_all", percent: 10, resets_at: iso(NOW + 86400), scope: null },
+        { ...scoped("Opus", 10, iso(NOW + 86400)), kind: "weekly_all" }, // not a model's own week
+        scoped("  Fable 5.1 ", 5, NOW + 3600), // unix seconds, as Claude Code also reads them
+        scoped("Fable 5.1", 99, NOW + 7200), // the same model again: the first one counts
+        scoped("Haiku", 7, iso(NOW + 86400)), // no reset names its window
+        scoped("Sonnet", true, null), // no use or reset time: listed, without a window
+        scoped("Opus", 3, Number.POSITIVE_INFINITY), // no reset time it can be
+        scoped(null, 1, iso(NOW)),
+        scoped("x".repeat(65), 1, iso(NOW)),
+        { kind: "weekly_scoped", percent: 1, resets_at: iso(NOW), scope: null },
+        "not an entry",
+      ],
+      cedar_ember: {
+        eligible: true,
+        grants: [
+          fableGrant(),
+          fableGrant({ paused: true }),
+          fableGrant({ resets_left: 0 }),
+          fableGrant({ clears: ["seven_day", "seven_day_overage_included"], ends_at: null }),
+          fableGrant({ clears: null }), // no list: it does not say it clears a model's window
+        ],
+      },
+    };
+    expect(claudeModels(data, NOW)).toEqual([
+      {
+        model: "Fable 5.1",
+        window: { name: "7d", used: 5, lengthS: 604800, observedAt: NOW, resetsAt: NOW + 3600 },
+        banked: {
+          count: 2,
+          credits: [
+            { expiresAt: NOW + 86400, title: "Fable reset", clears: ["Fable"] },
+            { expiresAt: null, title: "Fable reset", clears: ["7d", "Fable"] },
+          ],
+        },
+      },
+      {
+        model: "Haiku",
+        window: { name: "7d", used: 7, lengthS: 604800, observedAt: NOW, resetsAt: NOW + 86400 },
+        banked: null,
+      },
+      // no reset names a key for these models' weeks that Claude Code is known to send
+      { model: "Sonnet", window: null, banked: null },
+      { model: "Opus", window: null, banked: null },
+    ]);
+    // reset times as JSON gives them: whole or float seconds, not milliseconds
+    const resetOf = (text: string) =>
+      claudeModels(parseJson(`{"limits": [${text}]}`), NOW)[0]?.window?.resetsAt;
+    const entry = (resetsAt: string) =>
+      `{"kind": "weekly_scoped", "percent": 1, "resets_at": ${resetsAt}, "scope": {"model": {"display_name": "Fable"}}}`;
+    expect(resetOf(entry("1765000000"))).toBe(1765000000);
+    expect(resetOf(entry("1765000000.0"))).toBe(1765000000);
+    expect(resetOf(entry("1.765e9"))).toBe(1765000000);
+    expect(resetOf(entry("1765000000000"))).toBeUndefined();
+    expect(resetOf(entry("0"))).toBeUndefined();
+    // the shared windows' banked resets do not change: a Fable-only grant clears nothing they pace
+    expect(claudeBanked(data).banked?.count).toBe(2);
+    // unknown when the shared resets are unknown, none when the plan gets none
+    const fableOnly = { limits: [scoped("Fable", 50, iso(NOW + 86400))] };
+    expect(claudeModels(fableOnly, NOW)[0]?.banked).toBeNull();
+    const surface = {
+      ...fableOnly,
+      cedar_ember: { eligible: false, ineligible_reason: "surface", grants: [fableGrant()] },
+    };
+    expect(claudeModels(surface, NOW)[0]?.banked).toBeNull();
+    const tier = {
+      ...fableOnly,
+      cedar_ember: { eligible: false, ineligible_reason: "tier", grants: [fableGrant()] },
+    };
+    expect(claudeModels(tier, NOW)[0]?.banked).toEqual({ count: 0, credits: [] });
+    // no limits list (or not a list): no models
+    expect(claudeModels({ seven_day: data.seven_day }, NOW)).toEqual([]);
+    expect(claudeModels({ limits: {} }, NOW)).toEqual([]);
+  });
+
   test("Codex accounts carry their plan, weight and banked resets", async () => {
     const body = (await (await service()(get("/v1/usage/codex"))).json()) as Fields;
     expect(body.accounts).toEqual([
@@ -739,6 +1092,8 @@ describe("HubService", () => {
         ],
         limits: null,
         banked: { count: 1, credits: [{ expires_at: NOW + 86400, title: "Full reset", clears: null }] },
+        models: null,
+        reset_kinds: null,
       },
       {
         label: "codex 2",
@@ -756,6 +1111,8 @@ describe("HubService", () => {
         ],
         limits: null,
         banked: { count: 0, credits: [] },
+        models: null,
+        reset_kinds: null,
       },
     ]);
     // the reset list only for the account the usage says has some; every call a GET
@@ -895,7 +1252,21 @@ describe("HubService", () => {
       [],
     ]);
     // read again fresh: a failure ten minutes later keeps it, without the 5h window that has reset
-    answers[USAGE_URL] = upstreamAnswers().b2?.[USAGE_URL] as [number, unknown];
+    // and without a model's week that has reset
+    const [status, fresh] = (upstreamAnswers().b2 as Record<string, [number, Fields]>)[USAGE_URL] as [
+      number,
+      Fields,
+    ];
+    const week = (display_name: string, resets_at: number) => ({
+      kind: "weekly_scoped",
+      percent: 100,
+      resets_at,
+      scope: { model: { display_name } },
+    });
+    answers[USAGE_URL] = [
+      status,
+      { ...fresh, limits: [week("Fable", NOW + 3000), week("Haiku", NOW + 86400)] },
+    ];
     mono += HUB_CACHE_S + 1;
     c.clock = NOW + 2000;
     await handle(get("/v1/usage/claude"));
@@ -905,6 +1276,10 @@ describe("HubService", () => {
     body = (await (await handle(get("/v1/usage/claude"))).json()) as Fields;
     bob = (body.accounts as Fields[])[1] as Fields;
     expect([bob.state, (bob.windows as Fields[]).map((w) => w.name)]).toEqual(["ok", ["7d"]]);
+    expect((bob.models as Fields[]).map((m) => [m.model, m.window === null])).toEqual([
+      ["Fable", true],
+      ["Haiku", false],
+    ]);
   });
 
   test("/v1/hub says it is the service, behind the access key, without reading any account", async () => {

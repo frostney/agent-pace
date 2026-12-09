@@ -499,7 +499,11 @@ under `/agent-pace`. Its options:
   POST on the same route with `{"grant":"<confirmed id>"}` to recheck the grant and discard the
   old observation. The reservation pauses reads of that credential for up to a minute. After
   claiming, DELETE with the returned reservation in `X-Reset-Reservation` ends that pause.
-  The service logs the upstream status and which path started the read.
+  With `&kind=session`, `weekly`, `fable` or `full`, the check names the grant a reset of that
+  kind spends now, as Claude Code's /limit-reset picks it (the first grant of the kind Claude
+  marks usable), with its `kind` and `gives_back_weekly`, and POST reserves only that grant.
+  Without `kind`, it names the grant Claude puts next in line if it clears `5h` or `7d`. The
+  service logs the upstream status and which path started the read.
 - **Answer:** `{"version": 1, "provider", "observed_at", "accounts": [...]}`, each account with
   `label`, `plan`, `weight`, `cooling_down`, `cooling_until` (when CLIProxyAPI routes to the
   account again, its `next_retry_after`; null when it is not cooling down or does not say),
@@ -510,8 +514,25 @@ under `/agent-pace`. Its options:
   `used`, `resets_at`, `length_s`; times in unix seconds), `limits` (the names of the windows the
   account has a limit on, started or not, so a 5-hour window that has not started is told from
   a plan without one; null for Codex, which does not say, and for an account not read) and
-  `banked` (`count`, `credits` with `expires_at`, `title`, `clears`; null when unknown), with
-  the header `X-Agent-Pace-Hub: 1`.
+  `banked` (`count`, `credits` with `expires_at`, `title`, `clears`; null when unknown),
+  `models` and `reset_kinds`. `models` lists the models with a weekly limit of their own beside
+  the windows every model shares, such as Fable: each `weekly_scoped` entry of Claude's
+  `limits`, which Claude Code's /usage shows as "Current week (Fable)". Each has `model` (the
+  name Claude gives it), `window` (as in `windows`, named `7d`; null when Claude gives no use or
+  reset time) and `banked`: the banked resets that say they clear its window, each `clears`
+  naming the shared windows it clears and the model's own as `Fable`, such as `["Fable"]` or
+  `["7d", "Fable"]`. Its `banked` is null when unknown, and for a model whose window no reset
+  is known to name (only Fable's is). A reset that clears `5h` or `7d` too is in `banked` as
+  well; one that clears only a model's window is not. `models` is empty when Claude lists no
+  such limit or no `limits`, and null for Codex and for an account not read. `reset_kinds`
+  groups the banked resets as Claude Code's /limit-reset offers them, in its order: `session`
+  (5-hour), `weekly`, `fable` (a reset that gives what Fable used back to the weekly limit,
+  `gives_back_weekly`) and `full`. Each kind has `count`, `usable` (Claude marks one usable
+  now), `expires_at` (its first to expire that has not; null when none does), `clears` and
+  `gives_back_weekly`; a reset that clears no window agent-pace can name is left out. It is
+  empty for a plan with no resets, and null for Codex, for an account not read and when Claude
+  does not say (no reset block, or one that leaves the resets unknown, when `banked` is null
+  too). With the header `X-Agent-Pace-Hub: 1`.
   The `label` is the note the credential has on the hub (unless it looks like an email
   address), else the provider and its place in the hub's list ("claude 2"), which moves when an
   account is added: set a note for a lasting name. No token, email address or upstream body is
