@@ -488,7 +488,10 @@ under `/agent-pace`. Its options:
 - **Cache:** pool snapshots are kept for a minute. Claude pool reads and reset checks share
   each account's one-minute reading and any request already in flight. After HTTP 429 the
   service waits for at least a minute, or longer if `Retry-After` asks for it. With no usable
-  hint it waits ten minutes. The pool can show its last good reading for up to half an hour
+  hint it waits ten minutes. A wait that began while CLIProxyAPI listed the credential as
+  needing a new sign-in (status `error`, an `unauthorized` message and no `next_retry_after`)
+  ends on the first listing that shows it signed in again; any other wait outlives token
+  refreshes and rewrites of the credential file. The pool can show its last good reading for up to half an hour
   after an error, with `detail` and `read_at` showing what happened and when the data was read.
 - **Reset checks:** a local dashboard with the management key can call
   `GET /v1/claude/reset-grant?auth_index=…` to check the exact usable grant. The

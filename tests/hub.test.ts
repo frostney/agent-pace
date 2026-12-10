@@ -745,6 +745,133 @@ describe("HubService", () => {
     expect(cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1")).toHaveLength(1);
   });
 
+  // CLIProxyAPI's listing of a lapsed login, of a 401 that only cools it down, and after a sign-in
+  const DEAD_LOGIN = {
+    status: "error",
+    status_message: "unauthorized (refresh token invalid)",
+    unavailable: true,
+  };
+  const SIGNED_IN = { status: "active", status_message: "", unavailable: false };
+  const UNAUTHORIZED_COOLDOWN = {
+    status: "error",
+    status_message: "unauthorized",
+    unavailable: true,
+    next_retry_after: iso(NOW + 1800),
+  };
+
+  test("a 429 wait from a lapsed login ends on the first listing that shows it signed in again", async () => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    const good = answers[USAGE_URL] as [number, unknown];
+    const callsTo = () => cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1").length;
+    const work = async () =>
+      (((await (await handle(get("/v1/usage/claude"))).json()) as Fields).accounts as Fields[])[0] as Fields;
+    Object.assign(cliproxy.files[0] as Fields, DEAD_LOGIN);
+    answers[USAGE_URL] = [429, {}];
+    cliproxy.retryAfter = "3600";
+    expect(await work()).toMatchObject({ state: "unreadable", detail: "HTTP 429" });
+    // still lapsed: left alone
+    mono += HUB_CACHE_S + 1;
+    c.clock = NOW + 61;
+    expect(await work()).toMatchObject({ state: "unreadable", detail: "HTTP 429" });
+    expect(callsTo()).toBe(1);
+    // signed in again: the file is rewritten in place, and the next listing ends the wait
+    Object.assign(cliproxy.files[0] as Fields, SIGNED_IN, {
+      modtime: iso(c.clock),
+      last_refresh: iso(c.clock),
+    });
+    answers[USAGE_URL] = good;
+    mono += HUB_CACHE_S + 1;
+    c.clock = NOW + 122;
+    expect(await work()).toMatchObject({ state: "ok", detail: null, read_at: NOW + 122 });
+    expect(callsTo()).toBe(2);
+  });
+
+  test("a reset check after the sign-in ends a lapsed login's wait without waiting for the pool", async () => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    Object.assign(cliproxy.files[0] as Fields, DEAD_LOGIN);
+    answers[USAGE_URL] = [429, {}];
+    cliproxy.retryAfter = "3600";
+    await handle(get("/v1/usage/claude"));
+    const signedIn = Object.assign(cliproxy.files[0] as Fields, SIGNED_IN, {
+      modtime: iso(NOW + 61),
+      last_refresh: iso(NOW + 61),
+    });
+    answers[USAGE_URL] = [200, grantUsage("grant_after_sign_in")];
+    c.clock = NOW + 61;
+    const check = await handle(grantRequest({ ...signedIn }));
+    expect(check.status).toBe(200);
+    expect(await check.json()).toMatchObject({ grant: { id: "grant_after_sign_in" } });
+    expect(cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1")).toHaveLength(2);
+  });
+
+  test("a read from before the sign-in that answers 429 after it sets no wait the sign-in already ended", async () => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    Object.assign(cliproxy.files[0] as Fields, DEAD_LOGIN);
+    answers[USAGE_URL] = [429, {}];
+    cliproxy.retryAfter = "3600";
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let relays = 0;
+    cliproxy.onRelay = async (body) => {
+      if (body.auth_index !== "a1") return;
+      relays += 1;
+      if (relays === 1) await held;
+      else answers[USAGE_URL] = [200, grantUsage("grant_after_sign_in")];
+    };
+    // the pool reads the lapsed login, and its upstream call is still open when the account is signed in
+    const pool = handle(get("/v1/usage/claude"));
+    while (relays === 0) await Bun.sleep(1);
+    const signedIn = Object.assign(cliproxy.files[0] as Fields, SIGNED_IN, {
+      modtime: iso(NOW),
+      last_refresh: iso(NOW),
+    });
+    const listings = () => cliproxy.calls.filter((call) => call.path === "/v0/management/auth-files").length;
+    const check = handle(grantRequest({ ...signedIn }));
+    // the reset check has listed the account signed in and waits on the open read
+    while (listings() < 2) await Bun.sleep(1);
+    await Bun.sleep(1);
+    release();
+    await pool;
+    const answered = await check;
+    expect(answered.status).toBe(200);
+    expect(await answered.json()).toMatchObject({ grant: { id: "grant_after_sign_in" } });
+    expect(relays).toBe(2);
+  });
+
+  test.each([
+    ["a good login", SIGNED_IN],
+    ["a 401 cooldown", UNAUTHORIZED_COOLDOWN],
+    ["a quota error", { status: "error", status_message: "quota exhausted", unavailable: true }],
+    [
+      "an active login with an old message",
+      { status: "active", status_message: "unauthorized", unavailable: false },
+    ],
+  ])("a 429 wait from %s outlives a token refresh", async (_, listed) => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    const good = answers[USAGE_URL] as [number, unknown];
+    Object.assign(cliproxy.files[0] as Fields, listed);
+    answers[USAGE_URL] = [429, {}];
+    cliproxy.retryAfter = "3600";
+    await handle(get("/v1/usage/claude"));
+    // CLIProxyAPI refreshes the token and rewrites the file; the login is good
+    Object.assign(cliproxy.files[0] as Fields, SIGNED_IN, {
+      modtime: iso(NOW + 61),
+      last_refresh: iso(NOW + 61),
+    });
+    answers[USAGE_URL] = good;
+    mono += HUB_CACHE_S + 1;
+    c.clock = NOW + 61;
+    const body = (await (await handle(get("/v1/usage/claude"))).json()) as Fields;
+    expect((body.accounts as Fields[])[0]).toMatchObject({ state: "unreadable", detail: "HTTP 429" });
+    expect(cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1")).toHaveLength(1);
+  });
+
   test("a pool snapshot expires with its oldest fresh Claude observation", async () => {
     const handle = service();
     const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
