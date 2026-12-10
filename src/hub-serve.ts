@@ -346,7 +346,10 @@ type CachedRead = {
 
 class AccountMemory {
   private readonly last = new Map<string, { read: AccountRead; at: number }>();
-  private readonly quiet = new Map<string, { until: number; failure: ReadFailure }>();
+  /** A wait marked `signIn` was set while the hub listed the credential as needing a new sign-in. */
+  private readonly quiet = new Map<string, { until: number; failure: ReadFailure; signIn: boolean }>();
+  /** The slots the hub's latest listing shows as needing a new sign-in. */
+  private readonly signIn = new Set<string>();
   private readonly shared = new Map<string, CachedRead>();
   // The dashboard's relay times out at 40 seconds. If it disappears, clear the hold after a minute.
   private readonly resets = new Map<string, { id: string; until: number }>();
@@ -368,7 +371,30 @@ class AccountMemory {
     }
   }
 
-  /** A file update or a disable/enable cycle may reuse the same upstream login. */
+  /**
+   * Takes the hub's listing of one provider: which credentials need a new sign-in. A wait set
+   * while one needed it was a dead login's answer, so it ends once the listing shows the
+   * credential signed in again. Any other wait stays, as a token refresh rewrites the file too.
+   */
+  listed(provider: Source, files: readonly Record<string, unknown>[]): void {
+    for (const slot of this.signIn) {
+      if (slot.startsWith(`${provider}\u0000`)) this.signIn.delete(slot);
+    }
+    for (const file of files) {
+      if (typeof file.auth_index !== "string" || file.disabled === true) continue;
+      const slot = this.backoffKey(accountKey(provider, file.auth_index, file));
+      if (needsSignIn(file)) {
+        this.signIn.add(slot);
+      } else if (this.quiet.get(slot)?.signIn === true) {
+        this.quiet.delete(slot);
+      }
+    }
+  }
+
+  /**
+   * A file update or a disable/enable cycle may reuse the same upstream login. Only a new sign-in
+   * after a lapsed login ends a wait early (`listed`).
+   */
   private backoffKey(key: string): string {
     return key.startsWith("claude\u0000") ? key.slice(0, key.lastIndexOf("\u0000")) : key;
   }
@@ -474,6 +500,7 @@ class AccountMemory {
     if (resting && now < resting.until) {
       failed = resting.failure;
     } else {
+      const signIn = this.signIn.has(waitKey);
       const got = await fetchRead();
       if (!("detail" in got)) {
         this.last.set(key, { read: got, at: now });
@@ -486,7 +513,7 @@ class AccountMemory {
       if (got.retryAfter !== null) {
         const until = retryFrom() + Math.max(HUB_CACHE_S, got.retryAfter);
         if ((this.quiet.get(waitKey)?.until ?? now) < until) {
-          this.quiet.set(waitKey, { until, failure: got });
+          this.quiet.set(waitKey, { until, failure: got, signIn });
         }
       }
     }
@@ -534,6 +561,21 @@ function coolingOf(file: Record<string, unknown>): { until: number | null; reaso
   const reasons = (wide.length > 0 ? wide : listed).map((c) => c.reason as string);
   const other = reasons.find((r) => !QUOTA_REASONS.includes(r));
   return { until, reason: other ?? (reasons.length > 0 ? "quota" : null) };
+}
+
+/**
+ * Whether the hub lists the credential as needing a new sign-in: CLIProxyAPI's `error` status
+ * with an `unauthorized` message and no `next_retry_after`. A 401 that only cools the credential
+ * down names when it ends, as a quota limit does.
+ */
+function needsSignIn(file: Record<string, unknown>): boolean {
+  if (file.status !== "error" || typeof file.status_message !== "string") {
+    return false;
+  }
+  if (!file.status_message.trim().toLowerCase().startsWith("unauthorized")) {
+    return false;
+  }
+  return typeof file.next_retry_after !== "string";
 }
 
 /** An operator's note names the account, unless it looks like an email address. */
@@ -633,6 +675,7 @@ async function readProvider(
   const managementKey = keyFile(options, "management-key");
   await directory.refresh(provider, managementKey);
   const mine = directory.files(provider);
+  memory.listed(provider, mine);
   const version = provider === "claude" ? claudeVersion(options, host) : "";
   const observedAt = host.now();
   memory.keepOnly(
@@ -794,6 +837,7 @@ export function hubHandler(options: HubServeOptions, host: Host): (request: Requ
     }
     const sameCredential = async (): Promise<boolean> => {
       await directory.refresh("claude", managementKey);
+      memory.listed("claude", directory.files("claude"));
       const file = directory.files("claude").find((candidate) => candidate.auth_index === index);
       return file !== undefined && file.disabled !== true && claudeRevision(file) === revision;
     };
