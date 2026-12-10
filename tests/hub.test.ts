@@ -830,8 +830,11 @@ describe("HubService", () => {
       modtime: iso(NOW),
       last_refresh: iso(NOW),
     });
+    const listings = () => cliproxy.calls.filter((call) => call.path === "/v0/management/auth-files").length;
     const check = handle(grantRequest({ ...signedIn }));
-    await Bun.sleep(10);
+    // the reset check has listed the account signed in and waits on the open read
+    while (listings() < 2) await Bun.sleep(1);
+    await Bun.sleep(1);
     release();
     await pool;
     const answered = await check;
