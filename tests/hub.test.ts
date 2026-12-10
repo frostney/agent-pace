@@ -806,6 +806,40 @@ describe("HubService", () => {
     expect(cliproxy.upstreamCalls().filter((call) => call.auth_index === "a1")).toHaveLength(2);
   });
 
+  test("a read from before the sign-in that answers 429 after it sets no wait the sign-in already ended", async () => {
+    const handle = service();
+    const answers = cliproxy.answers.a1 as Record<string, [number, unknown]>;
+    Object.assign(cliproxy.files[0] as Fields, DEAD_LOGIN);
+    answers[USAGE_URL] = [429, {}];
+    cliproxy.retryAfter = "3600";
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let relays = 0;
+    cliproxy.onRelay = async (body) => {
+      if (body.auth_index !== "a1") return;
+      relays += 1;
+      if (relays === 1) await held;
+      else answers[USAGE_URL] = [200, grantUsage("grant_after_sign_in")];
+    };
+    // the pool reads the lapsed login, and its upstream call is still open when the account is signed in
+    const pool = handle(get("/v1/usage/claude"));
+    while (relays === 0) await Bun.sleep(1);
+    const signedIn = Object.assign(cliproxy.files[0] as Fields, SIGNED_IN, {
+      modtime: iso(NOW),
+      last_refresh: iso(NOW),
+    });
+    const check = handle(grantRequest({ ...signedIn }));
+    await Bun.sleep(10);
+    release();
+    await pool;
+    const answered = await check;
+    expect(answered.status).toBe(200);
+    expect(await answered.json()).toMatchObject({ grant: { id: "grant_after_sign_in" } });
+    expect(relays).toBe(2);
+  });
+
   test.each([
     ["a good login", SIGNED_IN],
     ["a 401 cooldown", UNAUTHORIZED_COOLDOWN],

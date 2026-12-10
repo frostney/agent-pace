@@ -510,7 +510,9 @@ class AccountMemory {
         return { read: got, at: now, detail: null };
       }
       failed = got;
-      if (got.retryAfter !== null) {
+      // a listing since the read began shows the lapsed login signed in again, which ends its wait
+      const signedInSince = signIn && !this.signIn.has(waitKey);
+      if (got.retryAfter !== null && !signedInSince) {
         const until = retryFrom() + Math.max(HUB_CACHE_S, got.retryAfter);
         if ((this.quiet.get(waitKey)?.until ?? now) < until) {
           this.quiet.set(waitKey, { until, failure: got, signIn });
