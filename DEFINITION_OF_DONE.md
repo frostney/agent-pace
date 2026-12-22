@@ -24,12 +24,8 @@ Constraints make for it: the pacing commands stay within what those constraints 
 real T3 Code state is only read, and `resume` acts only through stand-ins and `--dry-run`.
 
 **Scope:** a change to `src/`, `bin/`, `package.json` or `bun.lock`, apart from a release's version
-bump alone. Any other change (documentation, CI, tests alone, a version bump) has no live verifier.
-After its merge, `git fetch origin <merge-sha> pull/<number>/head` (the merged branch is deleted)
-and check that the merge commit carries the pull request's own change:
-`git diff -U0 <merge-sha>^ <merge-sha>` and `git diff -U0 <merge-sha>^...<head-sha>`, each piped
-through `git patch-id --stable`, give the same non-empty id, and their `--name-status` lists match.
-On a mismatch, compare the two diffs and report the difference.
+bump alone. Any other change (documentation, CI, tests alone, a version bump) has no live verifier:
+for it, `merged` ends at the merge `/deliver` confirms on `main`.
 
 **Which runs:** every command whose code imports a changed module, followed from `src/cli.ts` and
 the entry points in `bin/`. A change to an entry point runs that entry point (`bin/agent-pace.ts`,

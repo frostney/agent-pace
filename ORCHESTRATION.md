@@ -9,9 +9,9 @@ Repository-owned delivery policy for agent-pace, read by `/deliver`.
 ## Delivery endpoint
 
 `endpoint: merged`: `/deliver` brings a pull request to passing CI and a completed review,
-squash-merges it to `main`, and ends once the after-merge check in
-[DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md#live-verifier) passes: the live verifier on the merge
-commit, or for a change outside its scope, the check that the merge carries the change.
+squash-merges it to `main`, and ends once the live verifier in
+[DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md#live-verifier) passes on the merge commit, or, for a
+change outside its scope, at the confirmed merge.
 
 ## Deployment
 
