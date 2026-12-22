@@ -36,10 +36,10 @@
   which the Python version did not have. Number formatting goes through `src/python-format.ts` and JSON through `src/python-json.ts`;
   never use `toFixed`, `String(number)` or `JSON.stringify` for output. A change to any of these
   is a breaking change and needs its own release note.
-- Never run agent-pace against the real backends or the real state while developing, except as the
-  live verifier in [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md#live-verifier) runs it, read-only
-  and with scratch state: no
-  `agent-pace claude` without `--state` pointing at a scratch directory and a dummy
+- The one exception to the rest of this rule is the live verifier in
+  [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md#live-verifier): real logins, scratch state, and
+  `resume` only through stand-ins. Otherwise never run agent-pace against the real backends or the
+  real state while developing: no `agent-pace claude` without `--state` pointing at a scratch directory and a dummy
   `CLAUDE_CODE_OAUTH_TOKEN`, and no real `codex` on `PATH`. A run without `--state` appends to
   the user's history and calls the live usage endpoint with their login. Likewise no
   `agent-pace hub serve` with the real key files or a real CLIProxyAPI, no client run with a

@@ -4,13 +4,10 @@ Every applicable item below is a gate, not a suggestion.
 
 ## Implementation and tests
 
-- The change satisfies the requested outcome and keeps the hard constraints in [AGENTS.md](AGENTS.md):
-  Bun only, no runtime dependencies, output as a contract, and the pacing commands only reading.
-- A change to the output contract (text lines, `--json` fields, help, usage errors or state files) is
-  a breaking change with its own release note.
-- Meaningful tests cover new or changed behaviour; a change to `src/assess.ts` is pinned by a test that
-  fails without it.
-- `bun run check` passes on the final head, and CI runs it on Ubuntu and macOS.
+- The change satisfies the requested outcome and keeps every rule in [AGENTS.md](AGENTS.md)'s Hard
+  Constraints, including what it says about the output contract and its release notes.
+- Tests follow AGENTS.md's Testing section, and `bun run check` passes on the final head; CI runs it
+  on Ubuntu and macOS.
 
 ## Documentation and handoff
 
@@ -22,33 +19,51 @@ Every applicable item below is a gate, not a suggestion.
 
 agent-pace's user runs it on a machine with real Claude Code and Codex logins, or with a client
 configuration that points at a hub, and reads what it says about the real windows. The live verifier
-does the same with the change: the checkout's own CLI, real usage endpoints or the real hub, and a
-scratch state directory, so the run neither appends to the user's history nor reads it. It is the one
-exception to AGENTS.md's rule against real backends, and it stays within what the pacing commands may
-do: `GET`s only.
+does the same with the change: the checkout's own CLI on that machine's real readings, with scratch
+state, so the user's history is neither appended to nor used. It is the exception AGENTS.md's Hard
+Constraints make for it: the pacing commands stay within what those constraints let them do, and
+`resume` acts only through stand-ins.
 
-**Scope:** every change to what the commands do (`src/`, `bin/`, `package.json`, `bun.lock`). A change that
-touches none of them (documentation, CI, tests alone) is out of scope: confirm its text or check on `main`.
+**Scope:** a change to `src/`, `bin/`, `package.json` or `bun.lock`, apart from a release's version
+bump alone. Any other change (documentation, CI, tests alone, a version bump) has no live verifier:
+after a `merged` delivery, `git show origin/main:<path>` matches each changed file at the pull
+request's head.
 
-Before handoff, on the pull request's final head, for the part of agent-pace the change touches:
-- **`claude`, `codex` or `plan`:** on a machine with that source's login, or a hub client
-  configuration, run `bun bin/agent-pace.ts <command> --state "$(mktemp -d)"`, and again with
-  `--json`. The pull request quotes the lines or fields the change affects as the run printed them.
-- **`hub serve`:** on the hub, beside the running service, run
-  `bun bin/agent-pace.ts hub serve --port <free port> --state "$(mktemp -d)"` with the hub's real key
-  files and CLIProxyAPI, ask it `GET /v1/usage/claude` and `GET /v1/usage/codex` with the access key
-  read from its file (never printed), stop it by its PID, and quote the changed fields of the answer.
-- **`resume`:** run the changed subcommand (`drain` with `--dry-run` first) with `--state` in a scratch directory, `--t3-home` on a
-  copy of the machine's real T3 Code state (its `userdata/statev2.sqlite` copied with `sqlite3`'s
-  `.backup`), and stand-ins for `t3` (`--t3-cli`) and for `claude` (first on `PATH`) that record what
-  they are asked, so no real thread is resumed and no client is updated. The pull request quotes what
-  it queued or would have sent.
+**Which runs:** every command whose code imports a changed module, followed from `src/cli.ts` and
+the entry points in `bin/`. A change to an entry point runs that entry point (`bin/agent-pace.ts`,
+`bin/claude-pace.ts` or `bin/codex-pace.ts`); a change to help or a usage error runs that `--help`
+or that bad call.
 
-A run passes when it exits 0, prints no `agent-pace:` error, and the lines, fields or answer the change
-affects show the changed behaviour on the real readings; `hub serve` answers `200` with them.
+**Scratch state, one per verification:** `s=$(mktemp -d); trap 'rm -rf "$s"' EXIT`, passed to
+every run as `--state "$s"`, so nothing is left behind. A change to what history feeds (rates, pace,
+lanes, token burn) first copies the real state directory
+(`${XDG_STATE_HOME:-~/.local/state}/agent-pace`) into `$s`; an empty history shows no estimate, so it cannot show such a change.
 
-After the merge, for a `merged` delivery: a merge deploys nothing, so the delivered result is the
-merged revision. Run the same check from a checkout of the merge commit. The fleet gets the change
-only through a release (a `v*` tag runs `.github/workflows/release.yml`) and the dotfiles pin bump
-that follows; running the released binary on the fleet, and on the hub after its service restarts,
-is that release's check, not `merged`'s ([ORCHESTRATION.md](ORCHESTRATION.md)).
+Before handoff, on the pull request's final head:
+- **`claude`, `codex` or `plan`:** `bun bin/agent-pace.ts <command> --state "$s"`, then the same
+  with `--json` within the minute, which the state's one-minute cache answers without a second live
+  read. It passes when it exits 0, prints no `agent-pace:` error line, and the lines or fields the
+  change affects show it on the real readings. `plan` reads both sources, so it needs both logins
+  (or the hub client configuration) and an empty `errors` field. Exit 3 (HTTP 429) is no result:
+  run it again once the wait it printed is over.
+- **`hub serve`:** on the hub, and only while the running service's own `GET /v1/usage/claude` and
+  `GET /v1/usage/codex` give every account a `detail` of `null` (no account waiting after an error
+  or a 429, no reset in progress), since a second instance does not know those waits:
+  `bun bin/agent-pace.ts hub serve --port <free port> --state "$s"`, with `--keys` and
+  `--cliproxy` as the service uses them. Ask it one `GET /v1/usage/claude` and one
+  `GET /v1/usage/codex` with the header `Authorization: Bearer <access key>`, the key read from
+  `<keys>/access-key` into a header file in `$s` (never in a command line or the output), and stop
+  it by its PID. It passes when both answer `200` with the changed fields and none of its
+  `agent-pace hub:` lines reports an upstream status outside 2xx.
+- **`resume`:** the changed subcommand with `--state "$s"`. `drain` runs with `--dry-run`, with
+  `--skip-pace-check` unless the change is to its pace check, with `--t3-home` on a copy of the
+  machine's T3 Code state (`userdata/statev2.sqlite` copied into `$s` with `sqlite3`'s `.backup`),
+  with `--t3-cli` naming a stand-in `t3`, and with a stand-in `claude` first on `PATH` that answers
+  `--version` and records anything else it is asked; `enqueue` takes `--t3-home` the same way.
+  It passes when it exits 0, prints no `agent-pace resume:` error, and what it queued or would have
+  sent shows the change.
+
+The pull request quotes the lines, fields or answer as the run printed them.
+
+After the merge, for a `merged` delivery: run the same check from a checkout of the merge commit.
+A merge deploys nothing; the release and the fleet are [ORCHESTRATION.md](ORCHESTRATION.md)'s.
