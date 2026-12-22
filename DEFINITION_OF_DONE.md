@@ -27,6 +27,9 @@ scratch state directory, so the run neither appends to the user's history nor re
 exception to AGENTS.md's rule against real backends, and it stays within what the pacing commands may
 do: `GET`s only.
 
+**Scope:** every change to what the commands do (`src/`, `bin/`, `package.json`, `bun.lock`). A change that
+touches none of them (documentation, CI, tests alone) is out of scope: confirm its text or check on `main`.
+
 Before handoff, on the pull request's final head, for the part of agent-pace the change touches:
 - **`claude`, `codex` or `plan`:** on a machine with that source's login, or a hub client
   configuration, run `bun bin/agent-pace.ts <command> --state "$(mktemp -d)"`, and again with
@@ -41,11 +44,11 @@ Before handoff, on the pull request's final head, for the part of agent-pace the
   they are asked, so no real thread is resumed and no client is updated. The pull request quotes what
   it queued or would have sent.
 
+A run passes when it exits 0, prints no `agent-pace:` error, and the lines, fields or answer the change
+affects show the changed behaviour on the real readings; `hub serve` answers `200` with them.
+
 After the merge, for a `merged` delivery: a merge deploys nothing, so the delivered result is the
 merged revision. Run the same check from a checkout of the merge commit. The fleet gets the change
 only through a release (a `v*` tag runs `.github/workflows/release.yml`) and the dotfiles pin bump
 that follows; running the released binary on the fleet, and on the hub after its service restarts,
 is that release's check, not `merged`'s ([ORCHESTRATION.md](ORCHESTRATION.md)).
-
-A change that touches no command (documentation, CI, tests alone) needs no live run: confirm its text
-or check on `main`.
