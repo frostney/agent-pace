@@ -11,5 +11,6 @@
     "enabled": true,
     "rules": { "preset": "recommended" }
   },
-  "assist": { "actions": { "source": { "organizeImports": "on" } } }
+  "assist": { "actions": { "source": { "organizeImports": "on" } } },
+  "markdown": { "parser": { "frontmatter": true } }
 }
