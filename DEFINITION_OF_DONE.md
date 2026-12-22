@@ -26,8 +26,8 @@ real T3 Code state is only read, and `resume` acts only through stand-ins and `-
 **Scope:** a change to `src/`, `bin/`, `package.json` or `bun.lock`, apart from a release's version
 bump alone. Any other change (documentation, CI, tests alone, a version bump) has no live verifier.
 After its merge, `git fetch` and check that the merge commit carries the pull request's own change:
-piped through `git patch-id --stable`, `git diff <merge-sha>^ <merge-sha>` and
-`git diff <base-sha>...<head-sha>` give the same id, and their `--name-status` lists match.
+`git diff -U0 <merge-sha>^ <merge-sha>` and `git diff -U0 <merge-sha>^...<head-sha>`, each piped
+through `git patch-id --stable`, give the same id, and their `--name-status` lists match.
 
 **Which runs:** every command whose code imports a changed module, followed from `src/cli.ts` and
 the entry points in `bin/`. A change to an entry point runs that entry point (`bin/agent-pace.ts`,
