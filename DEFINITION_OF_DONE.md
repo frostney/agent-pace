@@ -47,14 +47,14 @@ first copies the real state: `cp -R "${XDG_STATE_HOME:-$HOME/.local/state}/agent
 waits a minute so the copied one-minute Claude cache does not answer for the changed read.
 
 Before handoff, on the pull request's final head:
-- **`claude`, `codex` or `plan`:** `bun bin/agent-pace.ts <command> --state "$s"`, then the same
-  with `--json` (a second live read, except for `claude` without a hub, which its one-minute cache
+- **`claude`, `codex` or `plan`:** `bun bin/agent-pace.ts <command> --state "$s"`, then the same with
+  `--json` (a second live read, except for `claude` without a hub, which its one-minute cache
   answers). It passes when it exits 0, prints no `agent-pace:` line, and the lines or fields the
   change affects show it on the real readings. In Codex's `--json`, `banked_resets.via` is
   `app-server` or `hub`; `session-logs` means the live source was not read. `plan` needs both logins
-  (or the hub client configuration), no `unavailable` line and an empty `errors` field. A rate limit (exit 3, a 429 in
-  `plan`'s `errors` or a hub client's `agent-pace:` line) is no result: run it again once the wait
-  is over.
+  (or the hub client configuration), no `unavailable` line and an empty `errors` field. A rate limit
+  (exit 3, a 429 in `plan`'s `errors` or a hub client's `agent-pace:` line) is no result: run it again
+  once the wait is over.
 - **`hub serve`:** on the hub. Every request carries `Authorization: Bearer <access key>`, the key
   read from `<keys>/access-key` into a header file in `$s` (never in a command line or the output).
   First ask the running service `GET /v1/usage/claude` and `GET /v1/usage/codex`: a second instance
