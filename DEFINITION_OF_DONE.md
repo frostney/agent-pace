@@ -53,8 +53,8 @@ Before handoff, on the pull request's final head:
   change affects show it on the real readings. In Codex's `--json`, `banked_resets.via` is
   `app-server` or `hub`; `session-logs` means the live source was not read. `plan` needs both logins
   (or the hub client configuration), no `unavailable` line and an empty `errors` field. A rate limit
-  (exit 3, a 429 in `plan`'s `errors` or a hub client's `agent-pace:` line) is no result: run it again
-  once the wait is over.
+  (exit 3, or a `plan` `errors` entry or hub client's `agent-pace:` line that says `rate limiting`) is
+  no result: run it again once the wait is over.
 - **`hub serve`:** on the hub. Every request carries `Authorization: Bearer <access key>`, the key
   read from `<keys>/access-key` into a header file in `$s` (never in a command line or the output).
   First ask the running service `GET /v1/usage/claude` and `GET /v1/usage/codex`: a second instance
@@ -74,6 +74,7 @@ Before handoff, on the pull request's final head:
   JSON on stdin. It passes when it exits 0, prints no `agent-pace resume:` line on stderr, and what it
   scanned, queued or would have sent shows the change.
 
-The pull request quotes the lines, fields or answer as the run printed them.
+The pull request quotes the lines, fields or answer as the run printed them, with the hub's
+address, host names and account labels replaced by neutral placeholders: the repository is public.
 
 After the merge, for a `merged` delivery: run the same check from a checkout of the merge commit.
